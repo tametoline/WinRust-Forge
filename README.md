@@ -1,6 +1,6 @@
 # WinRust-Forge
 
-[HuhDept/WinRust](https://github.com/HuhDept/WinRust) をベースに、**Rust Explorer (`rust-explorer`)** と **PhotoView (`photoview`)** を強化・パッケージ化した Windows 向けファイルマネージャー & フォトビューアーです。
+[HuhDept/WinRust](https://github.com/HuhDept/WinRust) をベースに、**Rust Explorer (`rust-explorer`)**・**PhotoView (`photoview`)**・**Media Player (`player`)** を強化・パッケージ化した Windows 向けファイルマネージャー & メディアツール集です。
 
 > [!IMPORTANT]
 > **公式自動更新は無効化済みです。**
@@ -60,23 +60,29 @@
   - **編集中コピー & 保存 & リサイズ**: 編集中でも `コピー` ボタンや `Ctrl+C` で編集結果をそのままクリップボードへコピー可能。`コピーとして保存 (Ctrl+S)`・`上書き保存 (Ctrl+Shift+S)`・`画像のサイズ変更`（保存＆コピー対応）・ダークデザインの未保存確認ダイアログを搭載。
 - **エクスプローラー並び順同期 & 高速プリフェッチ & エッジ送り & ドラッグコピー**: Rust Explorer の現在の並び順・グループ順・検索結果を `--order` 経由で引き継ぎ、常駐ワーカー先読み＆LRU キャッシュ・縦長画像スクロール改善・全方向ウィンドウリサイズ・画面左右端クリック送り・表示画像のドラッグ＆ドロップコピーに対応。
 
+### 3. Media Player (`player.exe`)
+- **軽量ネイティブ再生 & 単一インスタンス**: Windows Media Foundation (`MFPlay`) ベースの音楽・動画プレーヤー（MP3 / WAV / FLAC / OGG / OPUS / M4A / MP4 / MKV / MOV / WEBM 等に対応）。2 つ目を開いた場合は新しいウィンドウを増やさず、既存ウィンドウで即座にトラックを切り替えます。
+- **滑らかなシーク & 直感操作**: シークや再生／一時停止の切替時に 70ms の S 字フェードをかけてプツ音（クリックノイズ）を低減。動画・アートワーク表示エリアのどこをクリックしても再生／一時停止を切り替えられます。
+- **プレイリスト & 字幕**: 同フォルダーの自動プレイリスト、`.m3u` プレイリストの読み込み／保存、`.srt` 字幕表示、リピート／再生速度変更、Windows 標準を乗っ取らない安全な「プログラムから開く」登録に対応。
+
 ## インストール方法
 
 > [!NOTE]
 > **Windows SmartScreen の警告について**: 配布バイナリ（`.exe`）には商用コード署名を付与していないため、初回実行時に「Windows によって PC が保護されました」と表示される場合があります。続行する場合は **「詳細情報」→「実行」** を選択してください。気になる場合は本リポジトリのソースコードからご自身でビルドすることもできます。
 
 ### 方法 A: インストーラー版（おすすめ）
-1. Releases から `WinRust-Forge-Setup-v1.1.4.exe` をダウンロードして実行します（管理者権限）。
-2. 「ファイル マネージャー」「フォト ビューアー」の 2 つが選択された状態で **インストール**（または **更新…**）をクリックします。
+1. Releases から `WinRust-Forge-Setup-v1.2.0.exe` をダウンロードして実行します（管理者権限）。
+2. 「ファイル マネージャー」「フォト ビューアー」「メディア プレーヤー」の 3 つが選択された状態で **インストール**（または **更新…**）をクリックします（不要なアプリはクリックして外せます）。
    - **既定のファイラーとして使う場合**: 「ファイル マネージャー」カード下部の **既定のファイラー: オフ ▾**（またはカード右上の歯車アイコン `⚙`）からスイッチをオンにします。インストール済みなら即座に反映され、オフやアンインストールで Windows 純正に復元されます（タスクバーは純正のまま維持されます。なお `Win+E` のみ Windows 側の仕様で純正エクスプローラーが開きます）。
    - インストール先:
      - `C:\Program Files\winrust-files\rs-files.exe`（スタートメニュー: `WinRust Explorer`）
      - `C:\Program Files\photoview\photoview.exe`（スタートメニュー: `Photo viewer` + 画像拡張子の「プログラムから開く」登録）
+     - `C:\Program Files\player\player.exe`（スタートメニュー: `WinRust Player` + 音楽／動画拡張子の「プログラムから開く」登録）
    - アンインストールは Windows「設定 → アプリ → インストールされているアプリ」の **WinRust-Forge** またはインストーラーの「インストール済みを削除」から行えます。
 
 ### 方法 B: ポータブル版
-1. Releases から `WinRust-Forge-Portable-v1.1.4.zip` を展開します。
-2. 同じフォルダ内に `rust-explorer.exe` と `photoview.exe` が入っているため、そのまま `rust-explorer.exe` を起動すると自動的に同フォルダの `photoview.exe` と連携します。
+1. Releases から `WinRust-Forge-Portable-v1.2.0.zip` を展開します。
+2. 同じフォルダ内に `rust-explorer.exe`・`photoview.exe`・`player.exe` が入っているため、そのまま起動して利用できます（`rust-explorer.exe` は同フォルダの `photoview.exe` と自動連携します）。
 
 ## ソースからのビルド
 

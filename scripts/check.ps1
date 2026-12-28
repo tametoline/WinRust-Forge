@@ -4,9 +4,9 @@
 param([Alias('p')][string]$Package)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
-if (-not $Package -and -not (Test-Path "$root\payload\rust-explorer.exe")) { & "$PSScriptRoot\build-plugins.ps1"; if ($LASTEXITCODE) { exit 1 } }
+if (-not $Package -and (-not (Test-Path "$root\payload\rust-explorer.exe") -or -not (Test-Path "$root\payload\photoview.exe") -or -not (Test-Path "$root\payload\player.exe"))) { & "$PSScriptRoot\build-plugins.ps1"; if ($LASTEXITCODE) { exit 1 } }
 
-$pkgs = if ($Package) { @('-p', $Package) } else { @('-p', 'winrust-common', '-p', 'rust-explorer', '-p', 'photoview', '-p', 'plugin-launcher') }
+$pkgs = if ($Package) { @('-p', $Package) } else { @('-p', 'winrust-common', '-p', 'rust-explorer', '-p', 'photoview', '-p', 'player', '-p', 'plugin-launcher') }
 Push-Location $root
 try {
     cargo clippy --locked @pkgs --all-targets -- -D warnings; $c = $LASTEXITCODE

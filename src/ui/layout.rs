@@ -3,7 +3,7 @@
 pub(crate) const DESK_W: f32 = 780.0;
 /// The picture ends here and the footer with the buttons starts.
 pub(crate) const DESK_H: f32 = 420.0;
-/// Lower bound of the headline area (no taskbar in this 2-app installer).
+/// Lower bound of the headline area (no taskbar in this 3-app installer).
 pub(crate) const BAR_T: f32 = 408.0;
 /// Below the windows: the headline and up to three lines under it.
 pub(crate) const SAY_T: f32 = 296.0;
@@ -12,8 +12,9 @@ const _: () = assert!(SAY_T < BAR_T && BAR_T < DESK_H);
 /// A component's window on the desktop: left, top, right, bottom.
 pub(crate) fn place(name: &str) -> Option<[f32; 4]> {
     let (l, t, w, h) = match name {
-        "rust-explorer-app" => (36.0, 36.0, 340.0, 236.0),
-        "photoview" => (404.0, 36.0, 340.0, 236.0),
+        "rust-explorer-app" => (24.0, 36.0, 232.0, 236.0),
+        "photoview" => (274.0, 36.0, 232.0, 236.0),
+        "player" => (524.0, 36.0, 232.0, 236.0),
         _ => return None,
     };
     Some([l, t, l + w, t + h])
@@ -34,7 +35,7 @@ mod tests {
                 quoted => quoted.trim_matches('"'),
             })
             .collect();
-        assert_eq!(names, vec!["rust-explorer-app", "photoview"], "unexpected PLUGINS table: {names:?}");
+        assert_eq!(names, vec!["rust-explorer-app", "photoview", "player"], "unexpected PLUGINS table: {names:?}");
         names
     }
 

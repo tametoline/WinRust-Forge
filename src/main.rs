@@ -1,4 +1,4 @@
-// WinRust-Forge installer (plugin-launcher.exe): installs rust-explorer (standalone app) and photoview.
+// WinRust-Forge installer (plugin-launcher.exe): installs rust-explorer (standalone app), photoview, and player.
 // Official upstream auto-updates (HuhDept/WinRust) are disabled.
 // The plugin exes are embedded (payload.txt, build.rs); a cargo target\release build reads payload\ two levels up in the repository. Needs admin (see app.manifest).
 #![windows_subsystem = "windows"]
@@ -134,6 +134,30 @@ const PLUGINS: &[Plugin] = &[
         settings: false,
         bulk: true,
         glyph: "\u{E91B}", // picture
+    },
+    Plugin {
+        name: "player",
+        title: Tr("Плеер", "Media player", "メディア プレーヤー", "Reprodutor de mídia", "媒体播放器"),
+        group: APPS,
+        desc: Tr(
+            "Медиаплеер WinRust-Forge (аудио и видео через Media Foundation): запуск в одном окне, клик по экрану для паузы, плавное 70 мс затухание при перемотке без щелчков, субтитры .srt и плейлисты .m3u.",
+            "WinRust-Forge Media player (audio & video via Media Foundation): single-instance playback, click-to-toggle play/pause, smooth 70 ms S-curve fade on seek/toggle, .srt subtitles, and .m3u playlists.",
+            "WinRust-Forge メディア プレーヤー（Media Foundation 対応の軽量音楽・動画プレーヤー）: 単一インスタンス起動、画面クリックで再生／一時停止、シーク／切替時の 70ms S 字フェードによるプツ音低減、.srt 字幕・.m3u プレイリスト対応。",
+            "Reprodutor de mídia WinRust-Forge (áudio e vídeo via Media Foundation): instância única, clique na tela para pausar, fade suave de 70 ms ao avançar sem estalos, legendas .srt e playlists .m3u.",
+            "WinRust-Forge 媒体播放器（基于 Media Foundation 的轻量音视频播放器）：单实例启动、点击画面播放/暂停、跳转与切换时 70ms 平滑淡入淡出防爆音，支持 .srt 字幕与 .m3u 播放列表。"
+        ),
+        warn: Tr(
+            "Программа добавляется в «Открыть с помощью» для mp3, wav, flac, ogg, m4a, mp4, mkv, mov, webm и др. Приложением по умолчанию её делаете вы сами в Параметрах.",
+            "The program is added to 'Open with' for mp3, wav, flac, ogg, m4a, mp4, mkv, mov, webm, etc. You make it the default app yourself in Settings.",
+            "mp3、wav、flac、ogg、m4a、mp4、mkv、mov、webm 等の「プログラムから開く」に追加されます。既定のアプリへの設定は Windows の設定から行えます。",
+            "O programa é adicionado a 'Abrir com' para mp3, wav, flac, ogg, m4a, mp4, mkv, mov, webm etc. Você mesmo o define como app padrão nas Configurações.",
+            "程序会被加入 mp3、wav、flac、ogg、m4a、mp4、mkv、mov、webm 等格式的「打开方式」。是否设为默认应用由你在「设置」中决定。"
+        ),
+        installed: || pl_dir().join("player.exe").is_file(),
+        actions: Some((pl_install, pl_uninstall)),
+        settings: false,
+        bulk: true,
+        glyph: "\u{E768}", // play
     },
 ];
 

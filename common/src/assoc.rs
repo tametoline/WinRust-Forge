@@ -14,3 +14,8 @@ pub const WT_TYPES: [(&str, &str, &str, &str, &[&str]); 2] = [
 pub const PV_EXTS: [&str; 11] = ["jpg", "jpeg", "jfif", "png", "bmp", "gif", "tif", "tiff", "webp", "heic", "avif"];
 pub const PV_PROG: &str = "WinRustPhoto";
 pub const PV_APP: &str = "WinRust Photo Viewer";
+
+/// Standalone Media Player's types, in step with player's EXTS.
+pub const PLAYER_EXTS: [&str; 16] = ["mp3", "wav", "wma", "m4a", "aac", "flac", "ogg", "opus", "mp4", "m4v", "mkv", "avi", "wmv", "mov", "webm", "3gp"];
+pub const PLAYER_PROG: &str = "WinRustPlayer";
+pub const PLAYER_APP: &str = "WinRust Player";

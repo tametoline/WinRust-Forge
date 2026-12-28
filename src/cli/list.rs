@@ -22,7 +22,7 @@ mod tests {
                 quoted => quoted.trim_matches('"'),
             })
             .collect();
-        assert_eq!(names, vec!["rust-explorer-app", "photoview"], "PLUGINS table not read: {names:?}");
+        assert_eq!(names, vec!["rust-explorer-app", "photoview", "player"], "PLUGINS table not read: {names:?}");
         names
     }
 

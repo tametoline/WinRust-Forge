@@ -60,6 +60,10 @@ pub(crate) fn pv_dir() -> PathBuf {
     program_files().join("photoview")
 }
 
+pub(crate) fn pl_dir() -> PathBuf {
+    program_files().join("player")
+}
+
 pub(crate) fn st_dir() -> PathBuf {
     program_files().join("rust-settings")
 }
@@ -100,6 +104,7 @@ pub(crate) fn tool_files(name: &str) -> Result<Vec<PathBuf>, String> {
         "topbar" => cfg_path(),
         "wintools" => wintools::wt_selection_file(),
         "photoview" => dir.join("register.reg"),
+        "player" => dir.join("register.reg"),
         _ => return Ok(files),
     };
     // Generic filenames alone are weak evidence, especially after a failed first install.
@@ -109,6 +114,7 @@ pub(crate) fn tool_files(name: &str) -> Result<Vec<PathBuf>, String> {
             "topbar" => matches!(text.trim(), "hide_onedrive=0" | "hide_onedrive=1"),
             "wintools" => !text.is_empty() && i18n::wintools::WtSelection::parse_saved(&text).format_lines() == text,
             "photoview" => text == pv_registration(),
+            "player" => text == pl_registration(),
             _ => false,
         };
         if ours { files.push(extra); }
@@ -124,6 +130,7 @@ pub(crate) fn tool_link(name: &str) -> Option<PathBuf> {
         "rust-explorer-app" => "WinRust Explorer",
         "wiztree" => "WinRust Disk",
         "photoview" => "Photo viewer",
+        "player" => "WinRust Player",
         _ => return None,
     };
     let link = start_lnk(label);

@@ -38,7 +38,7 @@ function Build([string]$dir, [string[]]$a) {
         if ($null -eq $prevFlags) { Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue } else { $env:CARGO_ENCODED_RUSTFLAGS = $prevFlags }
     }
 }
-$built = @(Build $root '-p', 'rust-explorer', '-p', 'photoview')
+$built = @(Build $root '-p', 'rust-explorer', '-p', 'photoview', '-p', 'player')
 $payload = foreach ($l in Get-Content "$root\payload.txt") {
     if ($l -match '^\s*(#|$)') { continue }
     $name, $src = $l -split '=', 2

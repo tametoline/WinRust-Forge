@@ -3,7 +3,51 @@ use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use crate::gui::*;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::time::Instant;
 use windows::Win32::Media::MediaFoundation::IMFPMediaPlayer;
+
+pub(super) const FADE_TIMER_ID: usize = 2;
+pub(super) const FADE_TICK_MS: u32 = 10;
+pub(super) const FADE_RELEASE_MS: f32 = 70.0;
+pub(super) const FADE_ATTACK_MS: f32 = 70.0;
+pub(super) const FADE_SEEK_SETTLE_MS: u128 = 30;
+
+/// Smooth raised-cosine squared curve (`0.0..=1.0` -> `0.0..=1.0`): zero slope at both ends and smooth in dB.
+pub(super) fn smooth_curve(u: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    let s = 0.5 - 0.5 * (u * std::f32::consts::PI).cos();
+    s * s
+}
+
+pub(super) fn attack_gain(from_gain: f32, elapsed_ms: f32, duration_ms: f32) -> f32 {
+    let from = from_gain.clamp(0.0, 1.0);
+    if duration_ms <= 0.0 { return 1.0; }
+    (from + (1.0 - from) * smooth_curve(elapsed_ms / duration_ms)).clamp(0.0, 1.0)
+}
+
+pub(super) fn release_gain(from_gain: f32, elapsed_ms: f32, duration_ms: f32) -> f32 {
+    let from = from_gain.clamp(0.0, 1.0);
+    if duration_ms <= 0.0 { return 0.0; }
+    (from * smooth_curve(1.0 - (elapsed_ms / duration_ms).clamp(0.0, 1.0))).clamp(0.0, 1.0)
+}
+
+/// Smooth 150 ms release/attack audio envelope state for `wintools` Player.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum FadeState {
+    Idle,
+    /// Waiting for MFPlay to enter `PLAYING` right after `open()` before launching the 150 ms attack.
+    WaitStart,
+    /// Smoothly fading down to 0.0 over 150 ms before calling `SetPosition`.
+    SeekRelease { target: f32, from_gain: f32, started: Instant, zero_held: bool },
+    /// Smoothly ducking to 0.0 and holding silence while dragging the seek bar.
+    ScrubSilent { target: f32, from_gain: f32, started: Instant, silenced: bool, zero_held: bool },
+    /// Holding 0.0 briefly after `SetPosition` so MFPlay flushes cleanly before fading back in.
+    SeekSettle { started: Instant },
+    /// Smoothly ramping volume from `from_gain` -> 1.0 over 150 ms.
+    Attack { from_gain: f32, started: Instant },
+    /// Smoothly fading down to 0.0 over 150 ms before calling `Pause()`.
+    PauseRelease { from_gain: f32, started: Instant, zero_held: bool },
+}
 
 pub(super) const EXTS: [&str; 16] = ["mp3", "wav", "wma", "m4a", "aac", "flac", "ogg", "opus", "mp4", "m4v", "mkv", "avi", "wmv", "mov", "webm", "3gp"];
 pub(super) const VIDEO: [&str; 8] = ["mp4", "m4v", "mkv", "avi", "wmv", "mov", "webm", "3gp"];
@@ -104,6 +148,8 @@ thread_local! {
     pub(super) static REST: Cell<((i32, i32), u32)> = const { Cell::new(((0, 0), 0)) }; // where the pointer is and for how many timer ticks
     pub(super) static AWAKE: Cell<bool> = const { Cell::new(false) }; // the screen is kept on for a film
     pub(super) static VOL: Cell<f32> = const { Cell::new(START_VOLUME) };
+    pub(super) static FADE: Cell<FadeState> = const { Cell::new(FadeState::Idle) };
+    pub(super) static FADE_GAIN: Cell<f32> = const { Cell::new(1.0) };
     static BEFORE_MUTE: Cell<f32> = const { Cell::new(START_VOLUME) }; // what a second mute comes back to
     pub(super) static WAIT: Cell<u32> = const { Cell::new(0) }; // timer ticks since open with nothing loaded
     pub(super) static LIST: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
@@ -174,7 +220,13 @@ pub(super) fn volume() -> f32 {
 pub(super) fn set_vol(v: f32) {
     let v = v.clamp(0.0, 1.0);
     VOL.set(v);
-    if let Some(p) = player() {
+    if matches!(FADE.get(), FadeState::Attack { .. }) {
+        FADE.set(FadeState::Idle);
+        FADE_GAIN.set(1.0);
+    }
+    if matches!(FADE.get(), FadeState::Idle)
+        && let Some(p) = player()
+    {
         unsafe {
             let _ = p.SetVolume(v);
         }

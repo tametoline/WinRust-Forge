@@ -23,6 +23,7 @@ pub fn component_exe_paths(id: &str) -> Vec<PathBuf> {
         "rust-settings" => vec![pf.join(r"rust-settings\rust-settings.exe"), pf.join(r"rust-settings\rs-wallpaper.exe")],
         "rust-shortcuts" => vec![pf.join(r"rust-shortcuts\rust-shortcuts.exe")],
         "photoview" => vec![pf.join(r"photoview\photoview.exe")],
+        "player" => vec![pf.join(r"player\player.exe")],
         "wiztree" => vec![pf.join(r"winrust-disk\wiztree.exe")],
         "wintools" => vec![pf.join(r"wintools\wintools.exe")],
         "debloat" => vec![pf.join(r"debloat\debloat.exe")],

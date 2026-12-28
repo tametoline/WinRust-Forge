@@ -1,14 +1,35 @@
 use super::layout::{activate, fullscreen, hit, layout, make_menus};
-use super::media::{frac, load_subs, open_all, save_list, seek_by, seek_to, set_rate, step, tick, toggle};
+use super::media::{begin_scrub, cancel_scrub, fade_tick, frac, load_subs, open_all, save_list, seek_by, seek_to, set_rate, step, tick, toggle, update_scrub};
 use super::paint::{paint_main, paint_screen};
 use super::state::*;
 use crate::{draw, gui::*};
+use std::path::PathBuf;
 use windows_sys::Win32::{
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
     UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
 };
 use winrust_common::t;
+
+pub(super) const PLAYER_OPEN_MAGIC: usize = 0x5752_504C; // "WRPL": single-instance handoff
+const WM_PLAYER_ACTIVATE: u32 = WM_APP + 30;
+const WM_PLAYER_OPEN: u32 = WM_APP + 31;
+
+/// Parses a `WM_COPYDATA` handoff from a second Player launch: `Some(Some(path))` = open file,
+/// `Some(None)` = focus existing window only, `None` = unrelated `WM_COPYDATA`.
+pub(super) unsafe fn decode_copydata(lp: LPARAM) -> Option<Option<PathBuf>> {
+    let c = unsafe { &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT) };
+    if c.dwData != PLAYER_OPEN_MAGIC {
+        return None;
+    }
+    if c.cbData == 0 || c.lpData.is_null() {
+        return Some(None);
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize) };
+    let u: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    let s = from_w(&u);
+    Some((!s.is_empty()).then(|| PathBuf::from(s)))
+}
 
 thread_local!(static WHEEL: std::cell::Cell<i32> = const { std::cell::Cell::new(0) }); // what is left of a row over the playlist
 
@@ -33,11 +54,19 @@ pub(super) unsafe extern "system" fn screen_proc(h: HWND, msg: u32, wp: WPARAM, 
             0
         }
         WM_LBUTTONDOWN => {
-            unsafe { SetFocus(GetParent(h)) };
+            let parent = unsafe { GetParent(h) };
+            unsafe { SetFocus(parent) };
+            if player().is_some() {
+                unsafe { PostMessageW(parent, WM_COMMAND, 5, 0) };
+            }
             0
         }
         WM_LBUTTONDBLCLK => {
             let parent = unsafe { GetParent(h) };
+            if player().is_some() {
+                // Reverse the first click's play/pause toggle so double-clicking for fullscreen keeps playback state.
+                unsafe { PostMessageW(parent, WM_COMMAND, 5, 0) };
+            }
             unsafe { PostMessageW(parent, WM_COMMAND, 21, 0) };
             0
         }
@@ -80,6 +109,9 @@ pub(super) unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPA
             draw::paint(h, paint_main);
         }
         WM_ERASEBKGND => {}
+        WM_TIMER if wp == FADE_TIMER_ID => {
+            fade_tick(h);
+        }
         WM_TIMER => {
             tick(h);
         }
@@ -89,7 +121,7 @@ pub(super) unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPA
             let part = hit(&g, x, y);
             let drag = UI.with_borrow(|u| u.drag);
             match drag {
-                Some(Part::Seek) => PROG.set(frac(&g.seek, x)),
+                Some(Part::Seek) => update_scrub(frac(&g.seek, x)),
                 Some(Part::Volume) => set_vol(frac(&g.vol, x)),
                 _ => {}
             }
@@ -129,7 +161,7 @@ pub(super) unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPA
                         u.drag = Some(Part::Seek);
                         u.pressed = None;
                     });
-                    PROG.set(frac(&g.seek, x));
+                    begin_scrub(h, frac(&g.seek, x));
                     unsafe { SetCapture(h) };
                 }
                 Part::Volume => {
@@ -153,7 +185,7 @@ pub(super) unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPA
                 Some(Part::Seek) => {
                     UI.with_borrow_mut(|u| u.drag = None);
                     unsafe { ReleaseCapture() };
-                    seek_to(frac(&g.seek, x));
+                    seek_to(h, frac(&g.seek, x));
                 }
                 Some(Part::Volume) => {
                     set_vol(frac(&g.vol, x));
@@ -172,10 +204,14 @@ pub(super) unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPA
             redraw(h);
         }
         WM_CAPTURECHANGED => {
+            let was_seek = UI.with_borrow(|u| u.drag == Some(Part::Seek));
             UI.with_borrow_mut(|u| {
                 u.drag = None;
                 u.pressed = None;
             });
+            if was_seek {
+                cancel_scrub(h);
+            }
             redraw(h);
         }
         WM_MOUSEWHEEL => {
@@ -255,6 +291,33 @@ pub(super) unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPA
             _ => {}
             }
         }
+        WM_COPYDATA => {
+            if let Some(maybe_path) = unsafe { decode_copydata(lp) } {
+                if let Some(path) = maybe_path {
+                    let raw = Box::into_raw(Box::new(path));
+                    if unsafe { PostMessageW(h, WM_PLAYER_OPEN, raw as usize, 0) } == 0 {
+                        unsafe { drop(Box::from_raw(raw)) };
+                    }
+                }
+                unsafe { PostMessageW(h, WM_PLAYER_ACTIVATE, 0, 0) };
+                return 1;
+            }
+            return 0;
+        }
+        WM_PLAYER_OPEN => {
+            if wp != 0 {
+                let path = unsafe { *Box::from_raw(wp as *mut PathBuf) };
+                open_all(h, vec![path]);
+            }
+        }
+        WM_PLAYER_ACTIVATE => {
+            unsafe {
+                if IsIconic(h) != 0 {
+                    ShowWindow(h, SW_RESTORE);
+                }
+                winrust_common::fg::force(h);
+            }
+        }
         WM_DROPFILES => {
             let drop = wp as HDROP;
             let mut b = vec![0u16; 32768];
@@ -269,6 +332,7 @@ pub(super) unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPA
             save_vol();
             unsafe {
                 KillTimer(h, 1);
+                KillTimer(h, FADE_TIMER_ID);
                 MENUS.with_borrow_mut(|v| for m in v.drain(..) {
                     DestroyMenu(m as HMENU);
                 });

@@ -4,6 +4,7 @@ use super::layout::layout;
 use super::state::*;
 use crate::gui::*;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use windows::{
     Win32::{
         Media::MediaFoundation::*,
@@ -57,7 +58,16 @@ fn open(h: HWND, track: Track) {
         return info(h, &format!("{}: {e}", p.display()));
     }
     if let Some(n) = &new {
-        let _ = unsafe { n.SetVolume(volume()) };
+        if volume() > 0.001 {
+            let _ = unsafe { n.SetVolume(0.0) };
+            FADE_GAIN.set(0.0);
+            FADE.set(FadeState::WaitStart);
+            unsafe { SetTimer(h, FADE_TIMER_ID, FADE_TICK_MS, None) };
+        } else {
+            let _ = unsafe { n.SetVolume(volume()) };
+            FADE_GAIN.set(1.0);
+            FADE.set(FadeState::Idle);
+        }
     }
     PLAYER.set(new);
     PLAYED.set(false);
@@ -163,15 +173,195 @@ pub(super) fn state(p: &IMFPMediaPlayer) -> MFP_MEDIAPLAYER_STATE {
 }
 
 pub(super) fn toggle(h: HWND) {
-    if let Some(p) = player() {
-        // the button follows the click at once; MFPlay changes state a little later and `tick` catches up
-        let playing = PLAYING.get();
-        unsafe {
-            let _ = if playing { p.Pause() } else { p.Play() };
-        }
-        PLAYING.set(!playing);
+    let Some(p) = player() else { return };
+    let now = Instant::now();
+    // Clicking Play/Pause mid-PauseRelease smoothly reverses back up without pausing audio.
+    if matches!(FADE.get(), FadeState::PauseRelease { .. }) {
+        FADE.set(FadeState::Attack { from_gain: FADE_GAIN.get(), started: now });
+        PLAYING.set(true);
         PENDING.set(6);
+        unsafe { SetTimer(h, FADE_TIMER_ID, FADE_TICK_MS, None) };
         redraw(h);
+        return;
+    }
+    let playing = PLAYING.get();
+    if playing {
+        PLAYING.set(false);
+        PENDING.set(6);
+        if volume() > 0.001 {
+            FADE.set(FadeState::PauseRelease { from_gain: FADE_GAIN.get(), started: now, zero_held: false });
+            unsafe { SetTimer(h, FADE_TIMER_ID, FADE_TICK_MS, None) };
+        } else {
+            unsafe { let _ = p.Pause(); }
+        }
+    } else {
+        PLAYING.set(true);
+        PENDING.set(6);
+        if volume() > 0.001 {
+            FADE_GAIN.set(0.0);
+            FADE.set(FadeState::Attack { from_gain: 0.0, started: now });
+            unsafe {
+                let _ = p.SetVolume(0.0);
+                let _ = p.Play();
+                SetTimer(h, FADE_TIMER_ID, FADE_TICK_MS, None);
+            }
+        } else {
+            unsafe { let _ = p.Play(); }
+        }
+    }
+    redraw(h);
+}
+
+/// Smoothly fades down to silence while the user drags the seek bar.
+pub(super) fn begin_scrub(h: HWND, f: f32) {
+    let f = f.clamp(0.0, 1.0);
+    PROG.set(f);
+    let len = DUR.get();
+    if len > 0 {
+        POS.set((len as f64 * f as f64) as i64);
+    }
+    if !PLAYING.get() || volume() <= 0.001 || player().is_none() {
+        return;
+    }
+    let now = Instant::now();
+    let already_silent = matches!(FADE.get(), FadeState::SeekSettle { .. } | FadeState::ScrubSilent { silenced: true, .. });
+    if already_silent {
+        FADE_GAIN.set(0.0);
+        FADE.set(FadeState::ScrubSilent { target: f, from_gain: 0.0, started: now, silenced: true, zero_held: true });
+    } else {
+        FADE.set(FadeState::ScrubSilent { target: f, from_gain: FADE_GAIN.get(), started: now, silenced: false, zero_held: false });
+        unsafe { SetTimer(h, FADE_TIMER_ID, FADE_TICK_MS, None) };
+    }
+}
+
+pub(super) fn update_scrub(f: f32) {
+    let f = f.clamp(0.0, 1.0);
+    PROG.set(f);
+    let len = DUR.get();
+    if len > 0 {
+        POS.set((len as f64 * f as f64) as i64);
+    }
+    if let FadeState::ScrubSilent { from_gain, started, silenced, zero_held, .. } = FADE.get() {
+        FADE.set(FadeState::ScrubSilent { target: f, from_gain, started, silenced, zero_held });
+    }
+}
+
+pub(super) fn cancel_scrub(h: HWND) {
+    if matches!(FADE.get(), FadeState::ScrubSilent { .. }) {
+        FADE.set(FadeState::Attack { from_gain: FADE_GAIN.get(), started: Instant::now() });
+        unsafe { SetTimer(h, FADE_TIMER_ID, FADE_TICK_MS, None) };
+    }
+}
+
+fn apply_position_now(f: f32) {
+    let f = f.clamp(0.0, 1.0);
+    PROG.set(f);
+    let len = DUR.get();
+    // Leave a 50ms margin before exact EOF so decoders never choke on seeking to the final byte.
+    let max_pos = (len - TICKS / 20).max(0);
+    let to = ((len as f64 * f as f64) as i64).clamp(0, max_pos);
+    POS.set(to);
+    if let Some(p) = player() && len > 0 {
+        let _ = unsafe { p.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from(to)) };
+    }
+}
+
+/// Advances the 150 ms smooth audio release/attack envelope timer (`FADE_TIMER_ID`).
+pub(super) fn fade_tick(h: HWND) {
+    let Some(p) = player() else {
+        FADE.set(FadeState::Idle);
+        FADE_GAIN.set(1.0);
+        unsafe { KillTimer(h, FADE_TIMER_ID) };
+        return;
+    };
+    let now = Instant::now();
+    let target_v = volume();
+    match FADE.get() {
+        FadeState::Idle => {
+            unsafe { KillTimer(h, FADE_TIMER_ID) };
+        }
+        FadeState::WaitStart => {
+            if state(&p) == MFP_MEDIAPLAYER_STATE_PLAYING {
+                FADE_GAIN.set(0.0);
+                FADE.set(FadeState::Attack { from_gain: 0.0, started: now });
+            } else {
+                unsafe { let _ = p.SetVolume(0.0); }
+            }
+        }
+        FadeState::SeekRelease { target, from_gain, started, zero_held } => {
+            let elapsed = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+            if elapsed < FADE_RELEASE_MS {
+                let g = release_gain(from_gain, elapsed, FADE_RELEASE_MS);
+                FADE_GAIN.set(g);
+                unsafe { let _ = p.SetVolume(target_v * g); }
+            } else if !zero_held {
+                FADE_GAIN.set(0.0);
+                FADE.set(FadeState::SeekRelease { target, from_gain, started, zero_held: true });
+                unsafe { let _ = p.SetVolume(0.0); }
+            } else {
+                FADE_GAIN.set(0.0);
+                apply_position_now(target);
+                FADE.set(FadeState::SeekSettle { started: now });
+            }
+        }
+        FadeState::ScrubSilent { target, from_gain, started, silenced, zero_held } => {
+            if silenced {
+                unsafe { KillTimer(h, FADE_TIMER_ID) };
+                return;
+            }
+            let elapsed = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+            if elapsed < FADE_RELEASE_MS {
+                let g = release_gain(from_gain, elapsed, FADE_RELEASE_MS);
+                FADE_GAIN.set(g);
+                unsafe { let _ = p.SetVolume(target_v * g); }
+            } else if !zero_held {
+                FADE_GAIN.set(0.0);
+                FADE.set(FadeState::ScrubSilent { target, from_gain, started, silenced: false, zero_held: true });
+                unsafe { let _ = p.SetVolume(0.0); }
+            } else {
+                FADE_GAIN.set(0.0);
+                FADE.set(FadeState::ScrubSilent { target, from_gain, started, silenced: true, zero_held: true });
+                unsafe { KillTimer(h, FADE_TIMER_ID) };
+            }
+        }
+        FadeState::SeekSettle { started } => {
+            FADE_GAIN.set(0.0);
+            unsafe { let _ = p.SetVolume(0.0); }
+            if now.saturating_duration_since(started).as_millis() >= FADE_SEEK_SETTLE_MS {
+                FADE.set(FadeState::Attack { from_gain: 0.0, started: now });
+            }
+        }
+        FadeState::Attack { from_gain, started } => {
+            let elapsed = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+            let g = attack_gain(from_gain, elapsed, FADE_ATTACK_MS);
+            FADE_GAIN.set(g);
+            unsafe { let _ = p.SetVolume(target_v * g); }
+            if g >= 0.999 || target_v <= 0.001 {
+                FADE_GAIN.set(1.0);
+                FADE.set(FadeState::Idle);
+                unsafe { KillTimer(h, FADE_TIMER_ID) };
+            }
+        }
+        FadeState::PauseRelease { from_gain, started, zero_held } => {
+            let elapsed = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+            if elapsed < FADE_RELEASE_MS {
+                let g = release_gain(from_gain, elapsed, FADE_RELEASE_MS);
+                FADE_GAIN.set(g);
+                unsafe { let _ = p.SetVolume(target_v * g); }
+            } else if !zero_held {
+                FADE_GAIN.set(0.0);
+                FADE.set(FadeState::PauseRelease { from_gain, started, zero_held: true });
+                unsafe { let _ = p.SetVolume(0.0); }
+            } else {
+                FADE_GAIN.set(0.0);
+                FADE.set(FadeState::Idle);
+                unsafe {
+                    KillTimer(h, FADE_TIMER_ID);
+                    let _ = p.Pause();
+                    let _ = p.SetVolume(target_v);
+                }
+            }
+        }
     }
 }
 
@@ -226,14 +416,14 @@ pub(super) fn tick(h: HWND) {
     });
     POS.set(pos);
     DUR.set(len);
-    if len > 0 && !seek_drag {
+    if len > 0 && !seek_drag && !matches!(FADE.get(), FadeState::SeekRelease { .. } | FadeState::ScrubSilent { .. } | FadeState::SeekSettle { .. }) {
         PROG.set((pos as f64 / len as f64).clamp(0.0, 1.0) as f32);
     }
     let st = state(&p);
     PLAYED.set(PLAYED.get() || st == MFP_MEDIAPLAYER_STATE_PLAYING);
     if PENDING.get() > 0 {
         PENDING.set(PENDING.get() - 1);
-    } else {
+    } else if !matches!(FADE.get(), FadeState::PauseRelease { .. }) {
         PLAYING.set(st == MFP_MEDIAPLAYER_STATE_PLAYING);
     }
     keep_awake(PLAYING.get() && SCREEN.with_borrow(|s| *s == ScreenKind::Video));
@@ -252,7 +442,17 @@ pub(super) fn tick(h: HWND) {
         // the end: nothing else stops it. MFPlay is back at the beginning by now, so the position says nothing
         let by = after_end(REPEAT.get(), CURRENT.get(), LIST.with_borrow(Vec::len));
         if by == Some(0) {
-            let _ = unsafe { p.Play() };
+            if volume() > 0.001 {
+                FADE_GAIN.set(0.0);
+                FADE.set(FadeState::Attack { from_gain: 0.0, started: Instant::now() });
+                unsafe {
+                    let _ = p.SetVolume(0.0);
+                    let _ = p.Play();
+                    SetTimer(h, FADE_TIMER_ID, FADE_TICK_MS, None);
+                }
+            } else {
+                let _ = unsafe { p.Play() };
+            }
         } else if let Some(by) = by { step(h, by) }
     }
     if tick_repaints(SHOWN.get(), shown(), len, sub_changed, WAIT.get() > 0) {
@@ -272,20 +472,41 @@ pub(super) fn moved(pos: i64, len: i64, seconds: i64) -> Option<f32> {
 
 pub(super) fn seek_by(h: HWND, seconds: i64) {
     if let Some(f) = moved(POS.get(), DUR.get(), seconds) {
-        seek_to(f);
+        seek_to(h, f);
         redraw(h);
     }
 }
 
-pub(super) fn seek_to(f: f32) {
+pub(super) fn seek_to(h: HWND, f: f32) {
     let f = f.clamp(0.0, 1.0);
     PROG.set(f);
     let len = DUR.get();
-    let to = (len as f64 * f as f64) as i64;
-    POS.set(to);
-    if let Some(p) = player() {
-        if len > 0 {
-            let _ = unsafe { p.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from(to)) };
+    if len > 0 {
+        POS.set((len as f64 * f as f64) as i64);
+    }
+    if len <= 0 || player().is_none() {
+        return;
+    }
+    if !PLAYING.get() || volume() <= 0.001 {
+        apply_position_now(f);
+        return;
+    }
+    let now = Instant::now();
+    match FADE.get() {
+        FadeState::SeekSettle { .. } | FadeState::ScrubSilent { silenced: true, .. } => {
+            apply_position_now(f);
+            FADE_GAIN.set(0.0);
+            FADE.set(FadeState::SeekSettle { started: now });
+            unsafe { SetTimer(h, FADE_TIMER_ID, FADE_TICK_MS, None) };
+        }
+        FadeState::SeekRelease { from_gain, started, zero_held, .. }
+        | FadeState::ScrubSilent { from_gain, started, silenced: false, zero_held, .. } => {
+            FADE.set(FadeState::SeekRelease { target: f, from_gain, started, zero_held });
+            unsafe { SetTimer(h, FADE_TIMER_ID, FADE_TICK_MS, None) };
+        }
+        _ => {
+            FADE.set(FadeState::SeekRelease { target: f, from_gain: FADE_GAIN.get(), started: now, zero_held: false });
+            unsafe { SetTimer(h, FADE_TIMER_ID, FADE_TICK_MS, None) };
         }
     }
 }

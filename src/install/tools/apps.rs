@@ -1,5 +1,5 @@
 use super::*;
-use winrust_common::assoc::{PV_APP, PV_EXTS, PV_PROG};
+use winrust_common::assoc::{PLAYER_APP, PLAYER_EXTS, PLAYER_PROG, PV_APP, PV_EXTS, PV_PROG};
 
 pub(crate) fn st_install() -> Result<(), String> {
     let r = tool_install("rust-settings.exe", &st_dir(), Some("WinRust Settings")).and_then(|_| tool_install("rs-wallpaper.exe", &st_dir(), None));
@@ -123,6 +123,43 @@ pub(crate) fn pv_uninstall() -> Result<(), String> {
     let _ = reg_del_tree(&format!(r"HKLM\SOFTWARE\Classes\{PV_PROG}"));
     let _ = reg_del_tree(r"HKLM\SOFTWARE\WinRust\PhotoView");
     tool_remove("photoview");
+    Ok(())
+}
+
+/// Standalone Media Player: Start menu shortcut + "Open with" / Default apps entries (no Windows app hijacking).
+pub(crate) fn pl_install() -> Result<(), String> {
+    tool_install("player.exe", &pl_dir(), Some("WinRust Player"))?;
+    with_payload(&[], |dir| {
+        let f = dir.join("register.reg");
+        fs::write(&f, pl_registration()).map_err(|e| format!("{}: {e}", f.display()))?;
+        run("reg", &["import", &f.display().to_string()])
+    })
+}
+
+pub(super) fn pl_registration() -> String {
+    let exe = pl_dir().join("player.exe").display().to_string().replace('\\', r"\\");
+    let mut reg = format!(
+        "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\{PLAYER_PROG}]\r\n@=\"Media file\"\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\{PLAYER_PROG}\\shell\\open\\command]\r\n@=\"\\\"{exe}\\\" \\\"%1\\\"\"\r\n\r\n\
+         [HKEY_LOCAL_MACHINE\\SOFTWARE\\WinRust\\Player\\Capabilities]\r\n\"ApplicationName\"=\"{PLAYER_APP}\"\r\n\"ApplicationDescription\"=\"Fast audio and video player\"\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\WinRust\\Player\\Capabilities\\FileAssociations]\r\n"
+    );
+    for e in PLAYER_EXTS {
+        reg += &format!("\".{e}\"=\"{PLAYER_PROG}\"\r\n");
+    }
+    reg += &format!("\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\RegisteredApplications]\r\n\"{PLAYER_APP}\"=\"SOFTWARE\\\\WinRust\\\\Player\\\\Capabilities\"\r\n");
+    for e in PLAYER_EXTS {
+        reg += &format!("\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\.{e}\\OpenWithProgids]\r\n\"{PLAYER_PROG}\"=hex(0):\r\n");
+    }
+    reg
+}
+
+pub(crate) fn pl_uninstall() -> Result<(), String> {
+    for e in PLAYER_EXTS {
+        let _ = reg_del_val(&format!(r"HKLM\SOFTWARE\Classes\.{e}\OpenWithProgids"), PLAYER_PROG);
+    }
+    let _ = reg_del_val(r"HKLM\SOFTWARE\RegisteredApplications", PLAYER_APP);
+    let _ = reg_del_tree(&format!(r"HKLM\SOFTWARE\Classes\{PLAYER_PROG}"));
+    let _ = reg_del_tree(r"HKLM\SOFTWARE\WinRust\Player");
+    tool_remove("player");
     Ok(())
 }
 

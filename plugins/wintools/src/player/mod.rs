@@ -13,13 +13,78 @@ mod wndproc;
 
 use gdip as g;
 use media::{mfplay_create, no_mfplay, open_all};
-use wndproc::proc;
+use wndproc::{PLAYER_OPEN_MAGIC, proc};
 use crate::gui::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use winrust_common::t;
 
+const PLAYER_CLASS: &str = "wintools-player";
+const PLAYER_MUTEX: &str = "Local\\WinRustPlayerSingleInstance";
+
+struct SingleInstanceGuard(HANDLE);
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Sends `path` (or an empty focus request when `None`) to an already-running Player window via `WM_COPYDATA`.
+pub(super) fn hand_over_to_window(target: HWND, path: Option<&Path>) -> bool {
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    if target.is_null() {
+        return false;
+    }
+    let wide: Vec<u16> = path.map_or_else(Vec::new, |p| {
+        let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        w(&abs.to_string_lossy())
+    });
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(target, &mut pid);
+        if pid != 0 {
+            AllowSetForegroundWindow(pid);
+        }
+        let c = COPYDATASTRUCT {
+            dwData: PLAYER_OPEN_MAGIC,
+            cbData: (wide.len() * 2) as u32,
+            lpData: if wide.is_empty() { std::ptr::null_mut() } else { wide.as_ptr() as *mut _ },
+        };
+        let mut r = 0usize;
+        SendMessageTimeoutW(target, WM_COPYDATA, 0, &c as *const _ as isize, SMTO_ABORTIFHUNG, 2000, &mut r) != 0 && r == 1
+    }
+}
+
+fn hand_over_existing(path: Option<&Path>, wait_for_window: bool) -> bool {
+    let class = w(PLAYER_CLASS);
+    let attempts = if wait_for_window { 20 } else { 1 };
+    for attempt in 0..attempts {
+        let mut prev: HWND = std::ptr::null_mut();
+        loop {
+            prev = unsafe { FindWindowExW(std::ptr::null_mut(), prev, class.as_ptr(), std::ptr::null()) };
+            if prev.is_null() {
+                break;
+            }
+            if hand_over_to_window(prev, path) {
+                return true;
+            }
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    false
+}
+
 pub fn run(path: Option<PathBuf>) {
+    let mutex = unsafe { windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, w(PLAYER_MUTEX).as_ptr()) };
+    let already_exists = !mutex.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    let _single = SingleInstanceGuard(mutex);
+    if hand_over_existing(path.as_deref(), already_exists) {
+        return;
+    }
     if mfplay_create().is_none() {
         msg_box(std::ptr::null_mut(), no_mfplay(), windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR);
         return;
@@ -29,7 +94,7 @@ pub fn run(path: Option<PathBuf>) {
     }
     g::start();
     state::load_vol();
-    let h = window("wintools-player", t!("Плеер", "Player", tw: "媒體播放器", uk: "Плеєр", ar: "المشغّل", es: "Reproductor", fr: "Lecteur", de: "Player", tr: "Oynatıcı", pl: "Odtwarzacz"), 900, 580, proc, MAIN, 0);
+    let h = window(PLAYER_CLASS, t!("Плеер", "Player", tw: "媒體播放器", uk: "Плеєр", ar: "المشغّل", es: "Reproductor", fr: "Lecteur", de: "Player", tr: "Oynatıcı", pl: "Odtwarzacz"), 900, 580, proc, MAIN, 0);
     if let Some(p) = path {
         open_all(h, vec![p]);
     }
@@ -175,6 +240,54 @@ mod tests {
         assert_eq!(moved(2 * TICKS, len, -5), Some(0.0));
         assert_eq!(moved(98 * TICKS, len, 5), Some(1.0));
         assert_eq!(moved(0, 0, 5), None);
+    }
+
+    #[test]
+    fn fade_curves_glide_smoothly_over_70ms() {
+        use super::state::{FADE_ATTACK_MS, FADE_RELEASE_MS, attack_gain, release_gain};
+
+        assert_eq!(attack_gain(0.0, 0.0, FADE_ATTACK_MS), 0.0);
+        let mid_a = attack_gain(0.0, FADE_ATTACK_MS * 0.5, FADE_ATTACK_MS);
+        assert!(mid_a > 0.1 && mid_a < 0.4);
+        assert_eq!(attack_gain(0.0, FADE_ATTACK_MS, FADE_ATTACK_MS), 1.0);
+
+        assert_eq!(release_gain(1.0, 0.0, FADE_RELEASE_MS), 1.0);
+        let mid_r = release_gain(1.0, FADE_RELEASE_MS * 0.5, FADE_RELEASE_MS);
+        assert!(mid_r > 0.1 && mid_r < 0.4);
+        assert_eq!(release_gain(1.0, FADE_RELEASE_MS, FADE_RELEASE_MS), 0.0);
+    }
+
+    #[test]
+    fn single_instance_copydata_forwards_path_or_focus_only() {
+        use super::{hand_over_to_window, wndproc::decode_copydata};
+        use crate::gui::*;
+        use std::cell::RefCell;
+
+        thread_local! {
+            static GOT: RefCell<Vec<Option<PathBuf>>> = const { RefCell::new(Vec::new()) };
+        }
+        unsafe extern "system" fn receiver(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == WM_COPYDATA {
+                if let Some(p) = unsafe { decode_copydata(lp) } {
+                    GOT.with_borrow_mut(|v| v.push(p));
+                    return 1;
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(h, msg, wp, lp) }
+        }
+        unsafe {
+            let inst = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+            let cls = w("WinRustPlayerSingleInstTest");
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(receiver), hInstance: inst, lpszClassName: cls.as_ptr(), ..std::mem::zeroed() });
+            let h = CreateWindowExW(0, cls.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), inst, std::ptr::null());
+            assert!(!h.is_null());
+            let sample = PathBuf::from(r"C:\Music\テスト曲.mp3");
+            assert!(hand_over_to_window(h, Some(&sample)));
+            assert!(hand_over_to_window(h, None));
+            DestroyWindow(h);
+            assert_eq!(GOT.with_borrow(Clone::clone), vec![Some(sample), None]);
+        }
     }
 
     #[test]
