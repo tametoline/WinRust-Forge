@@ -84,7 +84,7 @@ pub(crate) unsafe fn nav_on_grip(h: HWND, x: i32) -> bool {
 pub const HOME_ROW: usize = 1;
 pub(crate) const FIRST_PIN: usize = HOME_ROW + 1; // after the Quick access heading and Home
 /// The fixed OneDrive row's glyph; pinned rows never use it, so it tells that row apart from a pin of the same folder.
-pub(crate) const ONEDRIVE_GLYPH: &str = "\u{E753}";
+pub const ONEDRIVE_GLYPH: &str = "\u{E753}";
 
 pub(crate) fn is_pin(i: usize) -> bool {
     (FIRST_PIN..FIRST_PIN + PIN_COUNT.get()).contains(&i)

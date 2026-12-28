@@ -30,7 +30,9 @@ pub(super) const TYPE_BADGES: usize = FIT_COLUMNS + 1;
 pub(super) const ICONS_ONLY: usize = TYPE_BADGES + 1;
 /// Menu id of "PowerShell buttons on toolbar".
 pub(super) const PS_BUTTONS: usize = ICONS_ONLY + 1;
-pub(super) const CHECKS: usize = PS_BUTTONS + 1;
+/// Menu id of "Show OneDrive in the left pane".
+pub(super) const SHOW_ONEDRIVE: usize = PS_BUTTONS + 1;
+pub(super) const CHECKS: usize = SHOW_ONEDRIVE + 1;
 /// Picture sizes of the named icon views, in logical pixels.
 const VIEWS: [i32; 4] = [256, 96, 48, SMALL];
 
@@ -89,6 +91,9 @@ pub(super) unsafe fn append(m: HMENU) {
         menu::item(m, FIT_COLUMNS, "\u{E90C}", ui::fitted::label(), ui::fitted::on());
         menu::item(m, SMOOTH_SCROLL, "\u{E962}", ui::smooth_scroll::label(), ui::smooth_scroll::on());
         menu::item(m, NAV_ICONS, "\u{E790}", ui::nav_icons::label(), ui::nav_icons::on());
+        if ui::onedrive().is_some() {
+            menu::item(m, SHOW_ONEDRIVE, ui::ONEDRIVE_GLYPH, onedrive_label(), !ui::onedrive_hidden());
+        }
         menu::item(m, PS_BUTTONS, "\u{E756}", ui::ps_buttons::label(), ui::ps_buttons::on());
         menu::item(m, TYPE_BADGES, "\u{EB9F}", ui::type_badges::label(), ui::type_badges::on());
         menu::item(m, ICONS_ONLY, "\u{E8A5}", icons_only::label(), icons_only::on());
@@ -102,6 +107,38 @@ fn apply_all_label() -> &'static str { t!("Применить ко всем па
 
 /// Explorer's Folder Options switch for tighter rows and gaps (#1786).
 fn compact_label() -> &'static str { t!("Уменьшить интервал между элементами (компактный вид)", "Decrease space between items (compact view)", ar: "تقليل المسافة بين العناصر (عرض مضغوط)", ja: "項目の間隔を縮小 (コンパクト表示)", pt: "Diminuir o espaçamento entre itens (exibição compacta)", zh: "减小项目间距（紧凑视图）", es: "Disminuir el espacio entre elementos (vista compacta)", de: "Abstand zwischen Elementen verringern (kompakte Ansicht)", fr: "Réduire l’espacement entre les éléments (affichage compact)", tr: "Öğeler arasındaki boşluğu azalt (kompakt görünüm)", tw: "減少項目間的間距（精簡檢視）", ko: "항목 사이의 간격 줄이기(간단히 보기)", cs: "Zmenšit mezery mezi položkami (kompaktní zobrazení)", uk: "Зменшити проміжок між елементами (компактний вигляд)", pl: "Zmniejsz odstępy między elementami (widok kompaktowy)") }
+
+fn onedrive_label() -> &'static str {
+    t!(
+        "Показывать OneDrive на левой панели",
+        "Show OneDrive in the left pane",
+        ar: "إظهار OneDrive في اللوحة اليمنى",
+        ja: "左ペインに OneDrive を表示",
+        pt: "Mostrar OneDrive no painel esquerdo",
+        zh: "在左侧窗格显示 OneDrive",
+        cs: "Zobrazit OneDrive v levém panelu",
+        es: "Mostrar OneDrive en el panel izquierdo",
+        de: "OneDrive im linken Bereich anzeigen",
+        fr: "Afficher OneDrive dans le volet gauche",
+        tr: "Sol bölmede OneDrive’ı göster",
+        tw: "在左窗格顯示 OneDrive",
+        ko: "왼쪽 창에 OneDrive 표시",
+        uk: "Показувати OneDrive на лівій панелі",
+        pl: "Pokaż OneDrive w lewym okienku"
+    )
+}
+
+fn toggle_onedrive(h: HWND) {
+    let hide = !ui::onedrive_hidden();
+    if let Err(e) = ui::set_onedrive_hidden(hide) {
+        warn(h, &tf!("Не удалось сохранить быстрый доступ: {}", "Couldn't save Quick access: {}", ar: "تعذر حفظ الوصول السريع: {}", ja: "クイック アクセスを保存できませんでした: {}", pt: "Não foi possível salvar o Acesso rápido: {}", zh: "无法保存快速访问：{}", es: "No se pudo guardar Acceso rápido: {}", tw: "無法儲存快速存取：{}", uk: "Не вдалося зберегти швидкий доступ: {}", fr: "Impossible d’enregistrer l’Accès rapide\u{A0}: {}", de: "Der Schnellzugriff konnte nicht gespeichert werden: {}", tr: "Hızlı erişim kaydedilemedi: {}", pl: "Nie udało się zapisać Szybkiego dostępu: {}", e));
+        return;
+    }
+    let message = pins::changed_msg();
+    if message != 0 {
+        unsafe { PostMessageW(HWND_BROADCAST, message, h as usize, 0); }
+    }
+}
 
 /// The view picked as menu id `id`.
 pub(super) fn pick(h: HWND, id: usize) {
@@ -117,6 +154,7 @@ pub(super) fn pick(h: HWND, id: usize) {
     if id == ZEBRA_ROWS { return ui::zebra::toggle(); }
     if id == SMOOTH_SCROLL { return ui::smooth_scroll::toggle(); }
     if id == NAV_ICONS { return ui::nav_icons::toggle(); }
+    if id == SHOW_ONEDRIVE { return toggle_onedrive(h); }
     if id == PS_BUTTONS { return ui::ps_buttons::toggle(); }
     if id == FIT_COLUMNS { return ui::fitted::toggle(); }
     if id == CHECKS { return ui::checks::toggle(); }
@@ -152,7 +190,7 @@ mod tests {
     #[test]
     fn view_menu_ids_are_covered_and_disjoint_from_ownstyle() {
         let range = FIRST..=CHECKS;
-        for id in [FIRST, LIST, DETAILS, APPLY_ALL, COMPACT_VIEW, ZEBRA_ROWS, SMOOTH_SCROLL, NAV_ICONS, FIT_COLUMNS, TYPE_BADGES, ICONS_ONLY, PS_BUTTONS, CHECKS] {
+        for id in [FIRST, LIST, DETAILS, APPLY_ALL, COMPACT_VIEW, ZEBRA_ROWS, SMOOTH_SCROLL, NAV_ICONS, FIT_COLUMNS, TYPE_BADGES, ICONS_ONLY, PS_BUTTONS, SHOW_ONEDRIVE, CHECKS] {
             assert!(range.contains(&id), "{id} must stay inside FIRST..=CHECKS");
         }
         const { assert!(CHECKS < ownstyle::FIRST, "View menu ids must stay below ownstyle::FIRST") };
