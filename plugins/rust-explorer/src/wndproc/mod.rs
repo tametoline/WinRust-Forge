@@ -119,7 +119,21 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                 0
             }
             // mouse buttons 4 / 5 (and keyboard media keys) arrive as APPCOMMAND_BROWSER_BACKWARD / _FORWARD
-            0x0319 if !desk() && matches!((lp >> 16) & 0x7FF, 1 | 2) => { nav(h, (lp >> 16) & 0x7FF == 1); 1 }
+            0x0319 if !desk() && matches!((lp >> 16) & 0x7FF, 1 | 2) => {
+                // Mouse thumb Back/Forward while hovering the inactive dual-pane half activates that half cleanly first
+                // (never running navigation inside a temporary `with_pane_in_st` swap).
+                if dual::is_visible() && !dual::is_temp_swapped() && ((lp >> 16) & 0xF000) == 0x8000 {
+                    let mut pt: POINT = std::mem::zeroed();
+                    if GetCursorPos(&mut pt) != 0 && let Some((_, true)) = dual::pane_at_screen_pt(pt.x, pt.y) {
+                        if dual::activate_partner(h) {
+                            let target = if columns::is_visible() { columns::window() } else { ST.with_borrow(|st| st.list) };
+                            if !target.is_null() { SetFocus(target); }
+                        }
+                    }
+                }
+                nav(h, (lp >> 16) & 0x7FF == 1);
+                1
+            }
             // the list reports its button downs here: middle click on a folder (or shortcut to a folder) opens it in a new tab
             WM_PARENTNOTIFY if !desk() && (wp & 0xFFFF) as u32 == WM_MBUTTONDOWN => {
                 let mut pt: POINT = std::mem::zeroed();

@@ -138,7 +138,7 @@ struct DualState {
     split_drag: Option<(i32, i32, i32)>, // (start_screen_x, start_ratio, avail_w)
     hover_split: bool,
     hover_hdr: Option<Side>,
-    temp_swapped: bool,
+    temp_swap_depth: u32,
 }
 
 impl Default for DualState {
@@ -152,7 +152,7 @@ impl Default for DualState {
             split_drag: None,
             hover_split: false,
             hover_hdr: None,
-            temp_swapped: false,
+            temp_swap_depth: 0,
         }
     }
 }
@@ -503,7 +503,7 @@ fn swap_st_and_partner() -> bool {
 }
 
 /// RAII guard that temporarily swaps `PARTNER` into `ST` if `hwnd` belongs to `PARTNER`,
-/// restoring `ST` unconditionally on drop (even on early return).
+/// restoring `ST` unconditionally on drop (even on early return or nested re-entrant `WM_PAINT`).
 struct TempSwapGuard(bool);
 impl Drop for TempSwapGuard {
     fn drop(&mut self) {
@@ -511,7 +511,7 @@ impl Drop for TempSwapGuard {
             let _ = swap_st_and_partner();
             DUAL.with(|c| {
                 if let Ok(mut d) = c.try_borrow_mut() {
-                    d.temp_swapped = false;
+                    d.temp_swap_depth = d.temp_swap_depth.saturating_sub(1);
                 }
             });
         }
@@ -519,17 +519,17 @@ impl Drop for TempSwapGuard {
 }
 
 /// Executes `f` with the pane owning `hwnd` installed in `ST`.
-/// If `hwnd` is already the active pane (or dual-pane is off), runs `f` directly with zero overhead.
+/// Re-entrancy-safe: if an outer temporary swap is active and Windows synchronously sends `WM_PAINT` /
+/// `NM_CUSTOMDRAW` / `LVN_GETDISPINFOW` to the other pane (currently parked in `PARTNER`), the nested call
+/// swaps it back into `ST` for the duration of `f` and restores the outer state on drop.
 pub(crate) fn with_pane_in_st<R>(hwnd: HWND, f: impl FnOnce() -> R) -> R {
-    let need_swap = is_partner_list(hwnd)
-        && DUAL.with(|c| c.try_borrow().is_ok_and(|d| !d.temp_swapped));
-    if !need_swap {
+    if !is_partner_list(hwnd) {
         return f();
     }
     let swapped = if swap_st_and_partner() {
         DUAL.with(|c| {
             if let Ok(mut d) = c.try_borrow_mut() {
-                d.temp_swapped = true;
+                d.temp_swap_depth += 1;
             }
         });
         true
@@ -546,7 +546,7 @@ pub(crate) fn with_partner_in_st<R>(f: impl FnOnce() -> R) -> Option<R> {
     if !is_visible() {
         return None;
     }
-    let already = DUAL.with(|c| c.try_borrow().is_ok_and(|d| d.temp_swapped));
+    let already = DUAL.with(|c| c.try_borrow().is_ok_and(|d| d.temp_swap_depth > 0));
     if already {
         return None;
     }
@@ -555,7 +555,7 @@ pub(crate) fn with_partner_in_st<R>(f: impl FnOnce() -> R) -> Option<R> {
     }
     DUAL.with(|c| {
         if let Ok(mut d) = c.try_borrow_mut() {
-            d.temp_swapped = true;
+            d.temp_swap_depth += 1;
         }
     });
     let _guard = TempSwapGuard(true);
@@ -586,7 +586,7 @@ pub(crate) fn with_pane_of_himl<R>(himl: isize, f: impl FnOnce() -> R) -> Option
 pub(crate) fn reset_partner_in_flight() {
     let redraw_list = DUAL.with(|c| {
         let Ok(mut d) = c.try_borrow_mut() else { return ptr::null_mut() };
-        let temp_swapped = d.temp_swapped;
+        let temp_swapped = d.temp_swap_depth > 0;
         let Some(p) = d.partner.as_mut() else { return ptr::null_mut() };
         let mut changed = false;
         for r in p.rows.iter_mut().chain(p.hidden.iter_mut().flatten()) {
@@ -630,7 +630,7 @@ pub(crate) unsafe fn reapply_icons_only() {
 
 /// True while `PARTNER` is temporarily swapped into `ST` (e.g. during painting, drop queries, or loading partner).
 pub(crate) fn is_temp_swapped() -> bool {
-    DUAL.with(|c| c.try_borrow().is_ok_and(|d| d.temp_swapped))
+    DUAL.with(|c| c.try_borrow().is_ok_and(|d| d.temp_swap_depth > 0))
 }
 
 /// Permanently switches active focus to the partner pane (`O(1)` swap, zero reload).
@@ -638,7 +638,7 @@ pub(crate) unsafe fn activate_partner(h: HWND) -> bool {
     if !is_visible() {
         return false;
     }
-    let already_swapped = DUAL.with(|c| c.try_borrow().is_ok_and(|d| d.temp_swapped));
+    let already_swapped = DUAL.with(|c| c.try_borrow().is_ok_and(|d| d.temp_swap_depth > 0));
     if already_swapped {
         return false;
     }
@@ -905,7 +905,7 @@ unsafe fn populate_partner(h: HWND, partner_tab_idx: usize) {
     if !swap_st_and_partner() {
         return;
     }
-    DUAL.with_borrow_mut(|d| d.temp_swapped = true);
+    DUAL.with_borrow_mut(|d| d.temp_swap_depth += 1);
     // Load the partner folder using the full existing pipeline (view mode, sort, columns, groups, icons).
     listing::load(h, dir);
     // Reset any in-flight marks on the swapped-out active pane so neither pane has stranded requests.
@@ -923,7 +923,7 @@ unsafe fn populate_partner(h: HWND, partner_tab_idx: usize) {
     });
     let _ = swap_st_and_partner();
     DUAL.with_borrow_mut(|d| {
-        d.temp_swapped = false;
+        d.temp_swap_depth = d.temp_swap_depth.saturating_sub(1);
         if let Some(p) = d.partner.as_mut() {
             p.loaded = true;
         }
@@ -1684,12 +1684,22 @@ mod tests {
             });
             sync_live_thumb_px();
 
-            // 1. View-mode swap isolates List view (Pane A) from Medium Icons 48px (Pane B).
+            // 1. View-mode swap isolates List view (Pane A) from Medium Icons 48px (Pane B),
+            //    and nested re-entrant `with_pane_in_st` (e.g. RedrawWindow painting Pane A while Pane B is swapped in)
+            //    correctly restores Pane A into ST so neither pane ever paints blank.
             assert!(viewmode::list() && viewmode::compact_icon() && thumb() == 96);
             assert!(is_live_thumb_px(48), "partner pane's 48px icon size must be live for workers");
             with_pane_in_st(lv_b, || {
+                assert_eq!(ST.with_borrow(|st| st.list), lv_b);
                 assert!(!viewmode::list() && !viewmode::compact_icon() && thumb() == 48 && view_size() == 48);
+                with_pane_in_st(lv_a, || {
+                    assert_eq!(ST.with_borrow(|st| st.list), lv_a, "nested repaint of Pane A must see Pane A in ST");
+                    assert!(viewmode::list() && thumb() == 96);
+                });
+                assert_eq!(ST.with_borrow(|st| st.list), lv_b, "dropping inner guard must restore Pane B in ST");
             });
+            assert_eq!(ST.with_borrow(|st| st.list), lv_a);
+            assert!(!is_temp_swapped());
             assert!(viewmode::list() && thumb() == 96 && view_size() == 96);
 
             // 2. Placeholder icons installed in himl_a must NEVER collide with himl_b, and drain installs into himl_b even while Pane A is in List view.

@@ -90,9 +90,22 @@ unsafe fn wheel_in_drag(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
 /// Column header, drawn by hand: bar colour, white / dim title, a sort arrow on the sorted column. The header reports its
 /// custom draw to its parent, the list, so the hook sits on the list.
 pub(crate) unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, id: usize, data: usize) -> LRESULT {
+    const WM_XBUTTONDOWN: u32 = 0x020B;
+    const WM_XBUTTONUP: u32 = 0x020C;
+    const WM_XBUTTONDBLCLK: u32 = 0x020D;
+    const WM_APPCOMMAND: u32 = 0x0319;
     if crate::dual::is_partner_list(h) {
-        if matches!(m, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK | WM_SETFOCUS) {
+        if !crate::dual::is_temp_swapped()
+            && matches!(
+                m,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK
+                    | WM_XBUTTONDOWN | WM_XBUTTONUP | WM_XBUTTONDBLCLK | WM_APPCOMMAND | WM_SETFOCUS
+            )
+        {
             crate::dual::activate_partner(GetParent(h));
+            if m == WM_XBUTTONDOWN {
+                SetFocus(h);
+            }
             return list_sub_inner(h, m, wp, lp, id, data);
         }
         return crate::dual::with_pane_in_st(h, || list_sub_inner(h, m, wp, lp, id, data));
