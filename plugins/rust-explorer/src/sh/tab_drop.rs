@@ -1,6 +1,6 @@
 use std::{cell::RefCell, ffi::c_void, path::{Path, PathBuf}};
 use windows::{core::*, Win32::{Foundation::*, System::{Com::*, Ole::*, SystemServices::{MK_RBUTTON, MODIFIERKEYS_FLAGS}}, UI::{Shell::*, WindowsAndMessaging::*}}};
-use super::{fileop::{has_virtual_files, paste_data_object}, drop_util::{ask, hdrop_paths, create_shortcut}, drop::{from_bin, restore_dropped, to_do, transfer}};
+use super::{fileop::{has_shell_drop_files, paste_data_object}, drop_util::{ask, hdrop_paths, create_shortcut, virtual_drop_effect}, drop::{from_bin, restore_dropped, to_do, transfer}};
 use crate::ui::TabDropZone;
 use crate::wm::TabFolderDrop;
 
@@ -141,7 +141,7 @@ pub(super) fn tab_strip_over(
         return DROPEFFECT_NONE;
     }
     if virtual_files {
-        return DROPEFFECT(DROPEFFECT_COPY.0 & allowed.0);
+        return virtual_drop_effect(allowed);
     }
     let link = DROPEFFECT(crate::drop_effect::shortcut(k.0, allowed.0));
     if link != DROPEFFECT_NONE { link } else { transfer(k, allowed, dragged, &dir) }
@@ -214,10 +214,11 @@ pub(super) fn tab_strip_drop(
         return Ok(());
     };
     if virtual_files {
-        let done = paste_data_object(HWND(main as *mut c_void), o.ok()?, &to)?;
-        let eff = if done { DROPEFFECT(DROPEFFECT_COPY.0 & allowed.0) } else { DROPEFFECT_NONE };
-        unsafe { *e = eff };
+        let eff = virtual_drop_effect(allowed);
         notify(eff);
+        let done = paste_data_object(HWND(main as *mut c_void), o.ok()?, &to)?;
+        let final_eff = if done { eff } else { DROPEFFECT_NONE };
+        unsafe { *e = final_eff };
         if done { crate::undo::record_unsupported(); }
         unsafe { let _ = PostMessageW(Some(HWND(main as *mut c_void)), crate::WM_APP, WPARAM(0), LPARAM(0)); }
         return Ok(());
@@ -273,7 +274,7 @@ impl TabDrop {
 impl IDropTarget_Impl for TabDrop_Impl {
     fn DragEnter(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
         let paths = o.ok().and_then(hdrop_paths).unwrap_or_default();
-        self.virtual_files.set(paths.is_empty() && o.ok().is_ok_and(has_virtual_files));
+        self.virtual_files.set(paths.is_empty() && o.ok().is_ok_and(has_shell_drop_files));
         *self.dragged.borrow_mut() = paths;
         self.right.set(k.contains(MK_RBUTTON));
         unsafe {
@@ -560,6 +561,142 @@ mod drop_tests {
         }.into();
         assert!(!super::super::fileop::has_virtual_files(&empty_data));
         assert!(super::super::fileop::paste_data_object(HWND::default(), &empty_data, &dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_image_drop_with_fd_linkui_and_no_preferred_effect_saves_exact_image() {
+        use windows::{core::*, Win32::{Foundation::*, System::{Com::*, DataExchange::RegisterClipboardFormatW, Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock}, Ole::*}, UI::Shell::*}};
+
+        #[implement(IDataObject)]
+        struct BrowserImageData {
+            cf_desc: u16,
+            cf_contents: u16,
+            cf_url_w: u16,
+            name: String,
+            bytes: Vec<u8>,
+        }
+
+        impl IDataObject_Impl for BrowserImageData_Impl {
+            fn GetData(&self, f: *const FORMATETC) -> Result<STGMEDIUM> {
+                unsafe {
+                    let f = &*f;
+                    if f.cfFormat == self.cf_desc && f.lindex == -1 && (f.tymed & TYMED_HGLOBAL.0 as u32) != 0 {
+                        let header = size_of::<u32>();
+                        let elem = size_of::<FILEDESCRIPTORW>();
+                        let hg = GlobalAlloc(GMEM_MOVEABLE, header + elem)?;
+                        let base = GlobalLock(hg) as *mut u8;
+                        if base.is_null() {
+                            let _ = GlobalFree(Some(hg));
+                            return Err(E_OUTOFMEMORY.into());
+                        }
+                        std::ptr::write_unaligned(base as *mut u32, 1u32);
+                        let mut fd: FILEDESCRIPTORW = std::mem::zeroed();
+                        // Exact Chromium OSExchangeDataProviderWin::CreateStorageForFileDescriptor flags:
+                        fd.dwFlags = FD_LINKUI.0 as u32;
+                        fd.cFileName = encode_descriptor_name(&self.name);
+                        std::ptr::write_unaligned(base.add(header) as *mut FILEDESCRIPTORW, fd);
+                        let _ = GlobalUnlock(hg);
+                        return Ok(STGMEDIUM {
+                            tymed: TYMED_HGLOBAL.0 as u32,
+                            u: STGMEDIUM_0 { hGlobal: hg },
+                            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                        });
+                    }
+                    if f.cfFormat == self.cf_contents && f.lindex == 0 && (f.tymed & (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0) as u32) != 0 {
+                        if f.tymed == TYMED_HGLOBAL.0 as u32 {
+                            let hg = GlobalAlloc(GMEM_MOVEABLE, self.bytes.len())?;
+                            let ptr = GlobalLock(hg) as *mut u8;
+                            if ptr.is_null() {
+                                let _ = GlobalFree(Some(hg));
+                                return Err(E_OUTOFMEMORY.into());
+                            }
+                            std::ptr::copy_nonoverlapping(self.bytes.as_ptr(), ptr, self.bytes.len());
+                            let _ = GlobalUnlock(hg);
+                            return Ok(STGMEDIUM {
+                                tymed: TYMED_HGLOBAL.0 as u32,
+                                u: STGMEDIUM_0 { hGlobal: hg },
+                                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                            });
+                        }
+                        let stm = SHCreateMemStream(Some(&self.bytes)).ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
+                        return Ok(STGMEDIUM {
+                            tymed: TYMED_ISTREAM.0 as u32,
+                            u: STGMEDIUM_0 { pstm: std::mem::ManuallyDrop::new(Some(stm)) },
+                            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                        });
+                    }
+                    if f.cfFormat == self.cf_url_w && f.lindex == -1 && (f.tymed & TYMED_HGLOBAL.0 as u32) != 0 {
+                        let url: Vec<u16> = format!("https://example.com/{}\0", self.name).encode_utf16().collect();
+                        let hg = GlobalAlloc(GMEM_MOVEABLE, url.len() * 2)?;
+                        let ptr = GlobalLock(hg) as *mut u16;
+                        if ptr.is_null() {
+                            let _ = GlobalFree(Some(hg));
+                            return Err(E_OUTOFMEMORY.into());
+                        }
+                        std::ptr::copy_nonoverlapping(url.as_ptr(), ptr, url.len());
+                        let _ = GlobalUnlock(hg);
+                        return Ok(STGMEDIUM {
+                            tymed: TYMED_HGLOBAL.0 as u32,
+                            u: STGMEDIUM_0 { hGlobal: hg },
+                            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                        });
+                    }
+                    Err(DV_E_FORMATETC.into())
+                }
+            }
+            fn GetDataHere(&self, _: *const FORMATETC, _: *mut STGMEDIUM) -> Result<()> { Err(E_NOTIMPL.into()) }
+            fn QueryGetData(&self, f: *const FORMATETC) -> HRESULT {
+                unsafe {
+                    let cf = (*f).cfFormat;
+                    if cf == self.cf_desc || cf == self.cf_contents || cf == self.cf_url_w { S_OK } else { DV_E_FORMATETC }
+                }
+            }
+            fn GetCanonicalFormatEtc(&self, _: *const FORMATETC, out: *mut FORMATETC) -> HRESULT {
+                unsafe { if !out.is_null() { (*out).ptd = std::ptr::null_mut(); } }
+                E_NOTIMPL
+            }
+            fn SetData(&self, _: *const FORMATETC, _: *const STGMEDIUM, _: BOOL) -> Result<()> { Ok(()) }
+            fn EnumFormatEtc(&self, dir: u32) -> Result<IEnumFORMATETC> {
+                if dir != DATADIR_GET.0 as u32 { return Err(E_NOTIMPL.into()); }
+                let fmts = [
+                    FORMATETC { cfFormat: self.cf_desc, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 },
+                    FORMATETC { cfFormat: self.cf_contents, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: 0, tymed: (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0) as u32 },
+                    FORMATETC { cfFormat: self.cf_url_w, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 },
+                ];
+                unsafe { SHCreateStdEnumFmtEtc(&fmts) }
+            }
+            fn DAdvise(&self, _: *const FORMATETC, _: u32, _: Ref<'_, IAdviseSink>) -> Result<u32> { Err(OLE_E_ADVISENOTSUPPORTED.into()) }
+            fn DUnadvise(&self, _: u32) -> Result<()> { Err(OLE_E_ADVISENOTSUPPORTED.into()) }
+            fn EnumDAdvise(&self) -> Result<IEnumSTATDATA> { Err(OLE_E_ADVISENOTSUPPORTED.into()) }
+        }
+
+        unsafe { let _ = OleInitialize(None); }
+        let dir = std::env::temp_dir().join(format!("rust-explorer-browser-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let data: IDataObject = unsafe {
+            BrowserImageData {
+                cf_desc: RegisterClipboardFormatW(w!("FileGroupDescriptorW")) as u16,
+                cf_contents: RegisterClipboardFormatW(w!("FileContents")) as u16,
+                cf_url_w: RegisterClipboardFormatW(w!("UniformResourceLocatorW")) as u16,
+                name: "browser_photo.png".into(),
+                bytes: png_bytes.clone(),
+            }.into()
+        };
+
+        assert!(super::super::fileop::has_shell_drop_files(&data));
+        assert_eq!(super::virtual_drop_effect(DROPEFFECT_COPY | DROPEFFECT_LINK), DROPEFFECT_COPY);
+        assert_eq!(super::virtual_drop_effect(DROPEFFECT_LINK), DROPEFFECT_LINK);
+        assert_eq!(super::virtual_drop_effect(DROPEFFECT_NONE), DROPEFFECT_NONE);
+
+        let ok = super::super::fileop::paste_data_object(HWND::default(), &data, &dir)
+            .expect("browser image drop with FD_LINKUI must succeed");
+        assert!(ok);
+        assert_eq!(std::fs::read(dir.join("browser_photo.png")).unwrap(), png_bytes);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

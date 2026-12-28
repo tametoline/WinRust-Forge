@@ -101,6 +101,20 @@ pub(super) fn confirm_drop_menu(main: isize, pt: &POINTL, action: &str) -> bool 
     }
 }
 
+/// Chooses the drop effect for virtual / browser-sourced drops (`FileGroupDescriptorW`, delayed `CF_HDROP`):
+/// prefers `DROPEFFECT_COPY`, falling back to `DROPEFFECT_LINK` or `DROPEFFECT_MOVE` when the source omits `COPY`.
+pub(super) fn virtual_drop_effect(allowed: DROPEFFECT) -> DROPEFFECT {
+    if allowed.0 & DROPEFFECT_COPY.0 != 0 {
+        DROPEFFECT_COPY
+    } else if allowed.0 & DROPEFFECT_LINK.0 != 0 {
+        DROPEFFECT_LINK
+    } else if allowed.0 & DROPEFFECT_MOVE.0 != 0 {
+        DROPEFFECT_MOVE
+    } else {
+        DROPEFFECT_NONE
+    }
+}
+
 /// What lies under a drop: a folder (its folder), the Recycle Bin, or a file to run with the dropped files (#1055).
 pub(super) enum DropAt { Folder(PathBuf), Bin(PathBuf), File(PathBuf) }
 

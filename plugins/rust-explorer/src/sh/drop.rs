@@ -1,6 +1,6 @@
 use std::{ffi::c_void, path::{Path, PathBuf}};
 use windows::{core::*, Win32::{Foundation::*, System::{Com::*, Ole::*, SystemServices::{MK_RBUTTON, MODIFIERKEYS_FLAGS}}, UI::{Shell::*, WindowsAndMessaging::*}}};
-use super::{fileop::{has_virtual_files, paste_data_object}, drop_util::{DropAt, handle_right_drop, hdrop_paths, takes_files, open_with_files, create_shortcut}};
+use super::{fileop::{has_shell_drop_files, paste_data_object}, drop_util::{DropAt, handle_right_drop, hdrop_paths, takes_files, open_with_files, create_shortcut, virtual_drop_effect}};
 
 #[implement(IDropTarget)]
 struct DropT { main: isize, own: isize, dragged: std::cell::RefCell<Vec<PathBuf>>, pin: std::cell::Cell<bool>, pin_ok: std::cell::Cell<bool>, in_tab_strip: std::cell::Cell<bool>, lit: std::cell::Cell<isize>, lit_list: std::cell::Cell<isize>, right: std::cell::Cell<bool>, helper: Option<IDropTargetHelper>, virtual_files: std::cell::Cell<bool>, data: std::cell::RefCell<Option<IDataObject>>, orig_desc: std::cell::RefCell<Option<Vec<u8>>>, desc_set: std::cell::Cell<bool> }
@@ -147,7 +147,7 @@ impl DropT {
                 }
                 Some(DropAt::Folder(to)) => {
                     let link = DROPEFFECT(crate::drop_effect::shortcut(k.0, (*e).0));
-                    if self.virtual_files.get() { DROPEFFECT(DROPEFFECT_COPY.0 & (*e).0) }
+                    if self.virtual_files.get() { virtual_drop_effect(*e) }
                     else if link != DROPEFFECT_NONE { link } else { transfer(k, *e, &self.dragged.borrow(), &to) }
                 }
                 }
@@ -170,7 +170,7 @@ impl IDropTarget_Impl for DropT_Impl {
         *self.orig_desc.borrow_mut() = obj.and_then(super::drop_util::take_drop_description);
         self.desc_set.set(false);
         self.pin_ok.set(!paths.is_empty() && paths.iter().all(|p| p.is_dir()));
-        self.virtual_files.set(paths.is_empty() && o.ok().is_ok_and(has_virtual_files));
+        self.virtual_files.set(paths.is_empty() && o.ok().is_ok_and(has_shell_drop_files));
         *self.dragged.borrow_mut() = paths;
         self.right.set(k.contains(MK_RBUTTON));
         unsafe {
@@ -265,12 +265,13 @@ impl IDropTarget_Impl for DropT_Impl {
             }
         }
         if self.virtual_files.get() {
-            // no files on disk (a mail attachment): the folder's own drop target writes them
+            // no files on disk yet (browser image, mail attachment, or delayed download): the folder's own drop target writes them
             if let DropAt::Folder(dir) = &to {
-                let done = paste_data_object(HWND(self.main as *mut c_void), o.ok()?, dir)?;
-                let eff = if done { DROPEFFECT(DROPEFFECT_COPY.0 & allowed.0) } else { DROPEFFECT_NONE };
-                unsafe { *e = eff };
+                let eff = virtual_drop_effect(allowed);
                 self.notify_drop(&o, pt, eff);
+                let done = paste_data_object(HWND(self.main as *mut c_void), o.ok()?, dir)?;
+                let final_eff = if done { eff } else { DROPEFFECT_NONE };
+                unsafe { *e = final_eff };
                 if done { crate::undo::record_unsupported(); }
                 unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), crate::WM_APP, WPARAM(0), LPARAM(0)); }
                 return Ok(());

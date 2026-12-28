@@ -16,13 +16,38 @@ pub(super) fn item(p: &PathBuf) -> Result<IShellItem> {
 
 fn has_format(data: &IDataObject, name: PCWSTR) -> bool {
     unsafe {
-        let fmt = FORMATETC { cfFormat: RegisterClipboardFormatW(name) as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+        let fmt = FORMATETC {
+            cfFormat: RegisterClipboardFormatW(name) as u16,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: (TYMED_HGLOBAL.0 | TYMED_ISTREAM.0) as u32,
+        };
         data.QueryGetData(&fmt) == S_OK
     }
 }
 
 pub(super) fn has_virtual_files(data: &IDataObject) -> bool {
     has_format(data, w!("FileGroupDescriptorW")) || has_format(data, w!("FileGroupDescriptor"))
+}
+
+/// True when `data` advertises `CF_HDROP` (including Chromium/Edge delay-rendered downloads whose
+/// `GetData(CF_HDROP)` rejects calls until `Drop` / `IDataObjectAsyncCapability::StartOperation`).
+pub(super) fn has_hdrop_format(data: &IDataObject) -> bool {
+    unsafe {
+        let fmt = FORMATETC {
+            cfFormat: CF_HDROP.0,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        data.QueryGetData(&fmt) == S_OK
+    }
+}
+
+pub(super) fn has_shell_drop_files(data: &IDataObject) -> bool {
+    has_virtual_files(data) || has_hdrop_format(data)
 }
 
 /// Pastes clipboard items without filesystem paths: shell items from portable devices (#160)
@@ -49,7 +74,7 @@ pub(super) fn paste_data_object(h: HWND, data: &IDataObject, to: &PathBuf) -> Re
             fo.PerformOperations()?;
             return Ok(!fo.GetAnyOperationsAborted()?.as_bool());
         }
-        if has_virtual_files(data) {
+        if has_shell_drop_files(data) {
             drop_onto_folder(h, data, &dest)?;
             return Ok(true);
         }
@@ -57,17 +82,29 @@ pub(super) fn paste_data_object(h: HWND, data: &IDataObject, to: &PathBuf) -> Re
     }
 }
 
-/// Delegates a virtual clipboard data object (e.g. `FileGroupDescriptorW` + `FileContents` from RDP)
-/// to the destination folder's own shell `IDropTarget`, matching Explorer's Paste path.
+const ALL_DROP_EFFECTS: DROPEFFECT = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
+
+/// Delegates a virtual or browser-sourced data object (e.g. Chromium/Edge `FileGroupDescriptorW` + `FileContents`
+/// with `FD_LINKUI`, delay-rendered `CF_HDROP`, or RDP virtual files) to the destination folder's own Shell
+/// `IDropTarget`, matching Explorer's native drop/paste path.
+///
+/// Chromium/Edge sets `FD_LINKUI` on `FileGroupDescriptorW` even for dragged images; Windows Shell's
+/// `CFSFolder::IDropTarget::DragEnter` rejects such payloads with `DROPEFFECT_NONE` unless `DROPEFFECT_LINK`
+/// is included in the offered effects mask.
 pub(super) fn drop_onto_folder(h: HWND, data: &IDataObject, dest: &IShellItem) -> Result<()> {
     unsafe {
         let folder: IShellFolder = dest.BindToHandler(None, &BHID_SFObject)?;
         let target: IDropTarget = folder.CreateViewObject(h)?;
-        let mut eff = preferred_drop_effect(data)
-            .map(|v| DROPEFFECT(v & (DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0)))
-            .filter(|&e| e != DROPEFFECT_NONE)
-            .unwrap_or(DROPEFFECT_COPY | DROPEFFECT_MOVE);
+        let preferred = preferred_drop_effect(data)
+            .map(|v| DROPEFFECT(v & ALL_DROP_EFFECTS.0))
+            .filter(|&e| e != DROPEFFECT_NONE);
+        let mut eff = preferred.unwrap_or(ALL_DROP_EFFECTS);
         target.DragEnter(data, MODIFIERKEYS_FLAGS(0), POINTL::default(), &mut eff)?;
+        if eff == DROPEFFECT_NONE && preferred.is_some() {
+            let _ = target.DragLeave();
+            eff = ALL_DROP_EFFECTS;
+            target.DragEnter(data, MODIFIERKEYS_FLAGS(0), POINTL::default(), &mut eff)?;
+        }
         if eff == DROPEFFECT_NONE {
             let _ = target.DragLeave();
             return Err(E_FAIL.into());
