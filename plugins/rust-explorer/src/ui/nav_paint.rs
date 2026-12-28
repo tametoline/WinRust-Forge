@@ -8,6 +8,38 @@ use windows_sys::Win32::{UI::Input::KeyboardAndMouse::{TRACKMOUSEEVENT, TME_LEAV
 use winrust_common::backbuf::BackBuffer;
 use crate::wm::WM_UI;
 
+/// Normalized lowercase path string for left-pane matching (trims trailing slashes except drive roots like `c:\`).
+fn nav_norm_lower(path: &Path) -> String {
+    let raw = path.to_string_lossy().to_lowercase();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    if trimmed.len() == 2 && trimmed.ends_with(':') {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Deepest matching left-pane path length containing `cur` (case-insensitive).
+pub(crate) fn deepest_nav_len<'a>(cur: &str, paths: impl Iterator<Item = &'a Path>) -> Option<usize> {
+    paths
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(nav_norm_lower)
+        .filter(|norm| is_inside(cur, norm))
+        .map(|norm| norm.len())
+        .max()
+}
+
+/// True when left-pane row `path` is one of the deepest matches for `cur` (highlights both Quick Access and Favorites duplicates).
+pub(crate) fn is_nav_here(best_len: Option<usize>, cur: &str, path: &Path) -> bool {
+    best_len.is_some_and(|best| {
+        if path.as_os_str().is_empty() {
+            return false;
+        }
+        let norm = nav_norm_lower(path);
+        norm.len() == best && is_inside(cur, &norm)
+    })
+}
+
 pub(crate) unsafe fn paint_nav(hwnd: HWND) {
     nav_scroll(hwnd, 0); // the window grew or a drive left: back inside the list
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
@@ -38,7 +70,7 @@ pub(crate) unsafe fn paint_nav(hwnd: HWND) {
     let spacing = compact::cur();
     let right = cr.right - sc(8) - nav_bar::room(&cr); // where the rows end
     NAV.with_borrow(|n| {
-        let here = n.iter().enumerate().filter(|(_, it)| !it.path.as_os_str().is_empty() && is_inside(&cur, &it.path.to_string_lossy().to_lowercase())).max_by_key(|(_, it)| (it.path.as_os_str().len(), it.glyph != FAVORITE_GLYPH)).map(|(i, _)| i);
+        let best_len = deepest_nav_len(&cur, n.iter().map(|it| it.path.as_path()));
         for (i, it, y) in pane_rows(n, cr.bottom, NAVSCROLL.get()) {
             if this_pc(&it.path) { fill(dc, rc(sc(12), y, cr.right - sc(12), y + 1), pal().line, 0); }
             if it.path.as_os_str().is_empty() {
@@ -47,7 +79,7 @@ pub(crate) unsafe fn paint_nav(hwnd: HWND) {
             }
             let hgt = nav_h(it);
             let r = rc(sc(8), y, right, y + hgt);
-            let (th, ta) = (hv(5000 + i as i32, hot == i as i32), hv(6000 + i as i32, here == Some(i)));
+            let (th, ta) = (hv(5000 + i as i32, hot == i as i32), hv(6000 + i as i32, is_nav_here(best_len, &cur, &it.path)));
             let p = press_t(5000 + i as i32);
             if th.max(ta) > 0.01 || p > 0.0 {
                 let active_fill = mix(pal().active, pal().accent, 0.28);
@@ -299,4 +331,52 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
 /// `dir` is `root` or a folder below it (both in lower case): `c:\work2` is not inside `c:\work`.
 pub(crate) fn is_inside(dir: &str, root: &str) -> bool {
     dir.strip_prefix(root).is_some_and(|rest| rest.is_empty() || root.ends_with('\\') || rest.starts_with('\\'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_access_and_favorites_pointing_to_same_folder_both_highlight() {
+        let paths = [
+            Path::new(r"D:\"),
+            Path::new(r"D:\Workspace\Music"),
+            Path::new(r"D:\Workspace\Art"),
+            Path::new(r"D:\Workspace\Music\"),
+            Path::new(r"D:\Workspace\OnlyFav"),
+        ];
+        // Direct match: both Quick Access (index 1) and Favorites (index 3) highlight; drive root D:\ does not.
+        let cur = r"d:\workspace\music";
+        let best = deepest_nav_len(cur, paths.iter().copied());
+        let lit: Vec<usize> = paths
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| is_nav_here(best, cur, p))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(lit, vec![1, 3]);
+
+        // Subfolder inside Music: both Quick Access and Favorites still highlight.
+        let sub = r"d:\workspace\music\track01";
+        let best_sub = deepest_nav_len(sub, paths.iter().copied());
+        let lit_sub: Vec<usize> = paths
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| is_nav_here(best_sub, sub, p))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(lit_sub, vec![1, 3]);
+
+        // Favorite-only folder still highlights alone.
+        let fav = r"d:\workspace\onlyfav";
+        let best_fav = deepest_nav_len(fav, paths.iter().copied());
+        let lit_fav: Vec<usize> = paths
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| is_nav_here(best_fav, fav, p))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(lit_fav, vec![4]);
+    }
 }
