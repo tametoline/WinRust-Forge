@@ -82,6 +82,7 @@ pub unsafe fn refresh() {
     } else {
         sync_cut_states(list);
         InvalidateRect(list, ptr::null(), 0);
+        columns::repaint();
     }
 }
 

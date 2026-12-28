@@ -23,6 +23,7 @@ impl Folder {
 fn parse_view(s: &str) -> Option<(bool, i32)> {
     if s == "d" { return Some((false, 0)); }
     if s == "l" { return Some((true, viewmode::LIST_SIZE)); }
+    if s == "c" { return Some((true, viewmode::COLUMN_SIZE)); }
     let size: i32 = s.strip_prefix('t')?.parse().ok()?;
     THUMB_SIZES.contains(&size).then_some((true, size))
 }
@@ -32,6 +33,7 @@ fn format_view(v: Option<(bool, i32)>) -> String {
         None => "-".to_string(),
         Some((false, _)) => "d".to_string(),
         Some((true, size)) if size == viewmode::LIST_SIZE => "l".to_string(),
+        Some((true, size)) if size == viewmode::COLUMN_SIZE => "c".to_string(),
         Some((true, size)) => format!("t{size}"),
     }
 }
@@ -41,7 +43,7 @@ fn parse_line(l: &str) -> Option<Folder> {
     let sort = parse_sort(f.next()?);
     let b = f.next()?;
     // The second column is the view in the 5-column format, or the score in the old 4-column one.
-    let (view, score) = if b == "-" || b == "d" || b == "l" || b.starts_with('t') {
+    let (view, score) = if b == "-" || b == "d" || b == "l" || b == "c" || b.starts_with('t') {
         (parse_view(b), f.next()?)
     } else {
         (None, b)
@@ -359,6 +361,12 @@ pub(super) fn remember_sort(from: HWND, dir: &Path) {
     edit_entry(from, dir, today(), |v, i| v[i].sort = Some(sort));
 }
 
+/// Saves an explicit `(col, asc)` sort order for `dir` without reading or modifying global `SORT_COL`/`SORT_ASC`.
+pub(super) fn remember_sort_order(from: HWND, dir: &Path, sort: (usize, bool)) {
+    if ui::recent() || no_folder(dir) { return; }
+    edit_entry(from, dir, today(), |v, i| v[i].sort = Some(sort));
+}
+
 /// The user wants the order shown now in every folder: those picked for single folders go.
 pub(super) fn sort_everywhere(from: HWND) {
     let sort = (SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
@@ -426,15 +434,18 @@ mod tests {
     fn view_field_accepts_details_and_known_sizes_only() {
         assert_eq!(parse_view("d"), Some((false, 0)));
         assert_eq!(parse_view("l"), Some((true, viewmode::LIST_SIZE)));
+        assert_eq!(parse_view("c"), Some((true, viewmode::COLUMN_SIZE)));
         assert_eq!(parse_view("t256"), Some((true, 256)));
         assert_eq!(parse_view("t16"), Some((true, viewmode::SMALL)));
         assert_eq!(parse_view("t999"), None);
         assert_eq!(sized(parse_view("d").unwrap(), 96), (false, 96));
         assert_eq!(sized(parse_view("l").unwrap(), 96), (true, viewmode::LIST_SIZE));
+        assert_eq!(sized(parse_view("c").unwrap(), 96), (true, viewmode::COLUMN_SIZE));
         assert_eq!(sized((true, 256), 96), (true, 256));
         assert_eq!(parse_view("-"), None);
         assert_eq!(format_view(Some((false, 96))), "d");
         assert_eq!(format_view(Some((true, viewmode::LIST_SIZE))), "l");
+        assert_eq!(format_view(Some((true, viewmode::COLUMN_SIZE))), "c");
         assert_eq!(format_view(Some((true, 96))), "t96");
     }
 

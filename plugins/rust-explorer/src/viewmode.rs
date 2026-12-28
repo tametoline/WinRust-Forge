@@ -6,13 +6,17 @@ use super::*;
 pub(super) const SMALL: i32 = 16;
 /// Saved size sentinel for "List" view (`l` in folders.txt): never collides with `THUMB_SIZES`.
 pub(super) const LIST_SIZE: i32 = 0;
-/// Menu ids: `FIRST + i` is `VIEWS[i]`, then List, Details and the View toggles (kept strictly below `ownstyle::FIRST`
+/// Saved size sentinel for "Columns" view (`c` in folders.txt): never collides with `LIST_SIZE` or `THUMB_SIZES`.
+pub(super) const COLUMN_SIZE: i32 = -1;
+/// Menu ids: `FIRST + i` is `VIEWS[i]`, then List, Details, Columns and the View toggles (kept strictly below `ownstyle::FIRST`
 /// and disjoint from `desktop/menu.rs`'s 1..=99 ids; `CHECKS` stays last so `FIRST..=CHECKS` covers all View items).
 pub(super) const FIRST: usize = 200;
 pub(super) const LIST: usize = FIRST + VIEWS.len();
 pub(super) const DETAILS: usize = LIST + 1;
+/// Menu id of "Columns" (Miller Columns, `Ctrl+Shift+7`).
+pub(super) const COLUMNS: usize = DETAILS + 1;
 /// Menu id of "Apply to all folders" (#2947).
-pub(super) const APPLY_ALL: usize = DETAILS + 1;
+pub(super) const APPLY_ALL: usize = COLUMNS + 1;
 /// Menu id of "Decrease space between items (compact view)" (#1786).
 pub(super) const COMPACT_VIEW: usize = APPLY_ALL + 1;
 /// Menu id of "Alternating row colors" (#2773).
@@ -38,21 +42,26 @@ const VIEWS: [i32; 4] = [256, 96, 48, SMALL];
 
 static SMALL_ON: AtomicBool = AtomicBool::new(false);
 static LIST_ON: AtomicBool = AtomicBool::new(false);
+static COLUMNS_ON: AtomicBool = AtomicBool::new(false);
 /// The icon view shows small icons (no pictures).
 pub(super) fn small() -> bool { SMALL_ON.load(Relaxed) }
 /// The folder window is in List view (16 px icon + name, top to bottom in columns).
 pub(super) fn list() -> bool { LIST_ON.load(Relaxed) }
-/// True for Small icons or List view (16 px system icon, single-line name, no thumbnails).
-pub(super) fn compact_icon() -> bool { small() || list() }
+/// The folder window is in macOS Finder-style Column view (Miller Columns).
+pub(super) fn columns() -> bool { COLUMNS_ON.load(Relaxed) }
+/// True for Small icons, List view, or Column view (no normal-list thumbnails).
+pub(super) fn compact_icon() -> bool { small() || list() || columns() }
 /// The icon view's picture size, in logical pixels, is now `size`.
 pub(super) fn size_set(size: i32) { SMALL_ON.store(size == SMALL, Relaxed); }
 pub(super) fn list_set(on: bool) { LIST_ON.store(on, Relaxed); }
+pub(super) fn columns_set(on: bool) { COLUMNS_ON.store(on, Relaxed); }
 pub(crate) fn swap_small(on: bool) -> bool { SMALL_ON.swap(on, Relaxed) }
 pub(crate) fn swap_list(on: bool) -> bool { LIST_ON.swap(on, Relaxed) }
+pub(crate) fn swap_columns(on: bool) -> bool { COLUMNS_ON.swap(on, Relaxed) }
 /// The current view in `folders.txt` representation.
 pub(super) fn current_view() -> (bool, i32) {
     let thumbs = ST.with_borrow(|st| st.thumbs);
-    if thumbs && list() { (true, LIST_SIZE) } else { (thumbs, view_size()) }
+    if thumbs && columns() { (true, COLUMN_SIZE) } else if thumbs && list() { (true, LIST_SIZE) } else { (thumbs, view_size()) }
 }
 
 /// Which named view a picture of `size` logical pixels is: Ctrl+wheel also stops between the named sizes.
@@ -65,11 +74,16 @@ pub(super) fn large_label() -> &'static str { t!("Крупные значки", 
 pub(super) fn medium_label() -> &'static str { t!("Обычные значки", "Medium icons", ar: "أيقونات متوسطة", ja: "中アイコン", pt: "Ícones médios", zh: "中等图标", es: "Íconos medianos", de: "Mittelgroße Symbole", fr: "Icônes moyennes", tr: "Orta boy simgeler", tw: "中圖示", ko: "보통 아이콘", uk: "Звичайні значки", pl: "Średnie ikony") }
 pub(super) fn small_label() -> &'static str { t!("Мелкие значки", "Small icons", ar: "أيقونات صغيرة", ja: "小さいアイコン", pt: "Ícones pequenos", zh: "小图标", es: "Íconos pequeños", de: "Kleine Symbole", fr: "Petites icônes", tr: "Küçük simgeler", tw: "小圖示", ko: "작은 아이콘", uk: "Дрібні значки", pl: "Małe ikony") }
 pub(super) fn list_label() -> &'static str { t!("Список", "List", ar: "قائمة", ja: "一覧", pt: "Lista", zh: "列表", es: "Lista", de: "Liste", fr: "Liste", tr: "Liste", tw: "清單", ko: "목록", uk: "Список", pl: "Lista") }
+pub(super) fn columns_label() -> &'static str { t!("Колонки", "Columns", ar: "الأعمدة", ja: "カラム", pt: "Colunas", zh: "分栏", cs: "Sloupce", es: "Columnas", de: "Spalten", fr: "Colonnes", tr: "Sütunlar", tw: "直欄", ko: "계층", uk: "Стовпці", pl: "Kolumny") }
 
 /// Adds the views to menu `m`, the one shown now ticked.
 pub(super) unsafe fn append(m: HMENU) {
     let size = view_size();
-    let now = if ST.with_borrow(|st| st.thumbs) { if list() { LIST } else { FIRST + named(size) } } else { DETAILS };
+    let now = if ST.with_borrow(|st| st.thumbs) {
+        if columns() { COLUMNS } else if list() { LIST } else { FIRST + named(size) }
+    } else {
+        DETAILS
+    };
     let rows = [
         (0, "\u{E91B}", t!("Огромные значки", "Extra large icons", ar: "أيقونات كبيرة جدًا", ja: "特大アイコン", pt: "Ícones extra grandes", zh: "超大图标", es: "Íconos muy grandes", de: "Extra große Symbole", fr: "Très grandes icônes", tr: "Çok büyük simgeler", tw: "超大圖示", ko: "아주 큰 아이콘", uk: "Величезні значки", pl: "Bardzo duże ikony")),
         (1, "\u{E80A}", large_label()),
@@ -77,6 +91,7 @@ pub(super) unsafe fn append(m: HMENU) {
         (3, "\u{E8FD}", small_label()),
         (4, "\u{E8FD}", list_label()),
         (5, "\u{EA37}", t!("Таблица", "Details", ar: "التفاصيل", ja: "詳細", pt: "Detalhes", zh: "详细信息", es: "Detalles", de: "Details", fr: "Détails", tr: "Ayrıntılar", tw: "詳細資料", ko: "자세히", uk: "Таблиця", pl: "Szczegóły")),
+        (6, "\u{E89A}", columns_label()),
     ];
     for (i, glyph, label) in rows { unsafe { menu::item(m, FIRST + i, glyph, &format!("{label}\tCtrl+Shift+{}", i + 1), FIRST + i == now) }; }
     unsafe {
@@ -150,6 +165,7 @@ pub(super) fn pick(h: HWND, id: usize) {
         return;
     }
     if id == LIST { return set_list(h); }
+    if id == COLUMNS { return set_columns(h); }
     if id == COMPACT_VIEW { return toggle_compact(); }
     if id == ZEBRA_ROWS { return ui::zebra::toggle(); }
     if id == SMOOTH_SCROLL { return ui::smooth_scroll::toggle(); }
@@ -190,7 +206,7 @@ mod tests {
     #[test]
     fn view_menu_ids_are_covered_and_disjoint_from_ownstyle() {
         let range = FIRST..=CHECKS;
-        for id in [FIRST, LIST, DETAILS, APPLY_ALL, COMPACT_VIEW, ZEBRA_ROWS, SMOOTH_SCROLL, NAV_ICONS, FIT_COLUMNS, TYPE_BADGES, ICONS_ONLY, PS_BUTTONS, SHOW_ONEDRIVE, CHECKS] {
+        for id in [FIRST, LIST, DETAILS, COLUMNS, APPLY_ALL, COMPACT_VIEW, ZEBRA_ROWS, SMOOTH_SCROLL, NAV_ICONS, FIT_COLUMNS, TYPE_BADGES, ICONS_ONLY, PS_BUTTONS, SHOW_ONEDRIVE, CHECKS] {
             assert!(range.contains(&id), "{id} must stay inside FIRST..=CHECKS");
         }
         const { assert!(CHECKS < ownstyle::FIRST, "View menu ids must stay below ownstyle::FIRST") };

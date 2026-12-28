@@ -43,6 +43,7 @@ pub use bg_menu::show_folder_bg;
 #[cfg(test)]
 pub use menu::menu_dump;
 
+pub(crate) use drop_util::DropAt;
 pub use drop_util::{drag, takes_files, open_with_files, create_shortcut, write_shortcut};
 pub use drop_async::end_async_drop;
 pub(crate) use drop_async::dispatch_drop;

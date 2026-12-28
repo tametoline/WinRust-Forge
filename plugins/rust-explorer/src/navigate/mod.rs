@@ -280,7 +280,7 @@ pub(super) use pinned_tabs::{tab_close_others, tab_duplicate, tab_toggle_pin};
 pub(super) use tabs::{moved_active, parse_tab_move, tab_close, tab_close_at, tab_detach, tab_give, tab_insert, tab_move, tab_new, tab_open, tab_select, tab_show};
 #[cfg(test)]
 pub(super) use tabs::tab_drop_index;
-pub(super) use view::{apply_folder_view, repitch_details, replace_normal_imagelist, rescale_thumbs, set_list, set_thumb_size, set_thumbs, toggle_compact, toggle_view, zoom};
+pub(super) use view::{apply_folder_view, repitch_details, replace_normal_imagelist, rescale_thumbs, set_columns, set_list, set_thumb_size, set_thumbs, toggle_compact, toggle_view, zoom};
 
 #[cfg(test)]
 pub(super) fn sample_state(dir: &str, names: &[&str]) -> RefCell<State> {

@@ -37,6 +37,11 @@ impl DropT {
             return None;
         }
         self.pin.set(false);
+        let col_wnd = crate::columns::window_isize();
+        if col_wnd != 0 && self.own == col_wnd {
+            unsafe { ScreenToClient(col_wnd as _, &mut p) };
+            return crate::columns::drop_target_at(p, &self.dragged.borrow());
+        }
         if !crate::desk() && let Some(dir) = crate::dual::header_drop_dir(self.own as _) {
             self.light(-1, std::ptr::null_mut());
             return Some(DropAt::Folder(dir));
@@ -94,7 +99,14 @@ impl DropT {
     }
 
     fn unlight(&self) {
-        if self.own == crate::ui::nav_window() { crate::ui::nav_hot(-1); crate::ui::nav_pin_hot(false); } else { self.light(-1, std::ptr::null_mut()); }
+        if self.own == crate::ui::nav_window() {
+            crate::ui::nav_hot(-1);
+            crate::ui::nav_pin_hot(false);
+        } else if self.own == crate::columns::window_isize() {
+            crate::columns::clear_drop_lit();
+        } else {
+            self.light(-1, std::ptr::null_mut());
+        }
     }
 
     fn sync_drop_hint(&self) {

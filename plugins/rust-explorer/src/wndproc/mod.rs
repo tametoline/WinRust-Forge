@@ -8,6 +8,7 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
         if !desk() && m != WM_NULL && m == pins::changed_msg() {
             if wp != h as usize {
                 ui::nav_refresh_pins();
+                columns::repaint();
                 if !ui::searching() && (this_pc(&cur_dir()) || is_home(&cur_dir())) { reload_kept(h); }
             }
             return 0;
@@ -284,7 +285,11 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
             WM_DRAWITEM | WM_MEASUREITEM => sh::menu_msg(m, wp, lp)
                 .unwrap_or_else(|| DefWindowProcW(h, m, wp, lp)),
             WM_NOTIFY => on_notify(h, lp),
-            WM_SETFOCUS => { SetFocus(ST.with_borrow(|st| st.list)); 0 }
+            WM_SETFOCUS => {
+                let target = if columns::is_visible() { columns::window() } else { ST.with_borrow(|st| st.list) };
+                if !target.is_null() { SetFocus(target); }
+                0
+            }
             WM_APP => { reload_kept(h); dual::refresh_partner(h, true); 0 }
             WM_RETRY => { retry_rename(h); 0 }
             WM_RENAMED => { show_renamed(wm::RENAMED.take(wp)); 0 }

@@ -36,6 +36,7 @@ mod classic; // the desktop hands Explorer's own folder windows (explorer.exe /s
 mod menu; // the folder's own menu, painted in our colours
 mod preview; // the picture next to the pointer over pictures and videos
 mod quicklook; // macOS-style Quick Look floating preview (Space key)
+mod columns; // macOS Finder-style Column View (Miller Columns, Ctrl+Shift+7)
 mod dual; // Dual-pane mode via tab drag-to-stack and double-click to unsplit
 mod copy_conflicts;
 mod task_dialog; mod checksum; // "SHA-256 checksum" of a file, compared with the one on the clipboard
@@ -207,6 +208,7 @@ fn main() {
         let mut msg = std::mem::zeroed();
         while runtime_guard::next_message(&mut msg) {
             let list = ST.with_borrow(|st| st.list);
+            let on_list = msg.hwnd == list || columns::is_hwnd(msg.hwnd);
             // Before translating or dispatching to the focused child: the list, address/search
             // edit and navigation all share the close-tab and reopen-tab shortcuts, but owned dialogs have their own root
             // and bare/Shift-only bindings must not steal typing in text boxes.
@@ -214,13 +216,13 @@ fn main() {
                 && !browser.is_null() && GetAncestor(msg.hwnd, GA_ROOT) == browser && IsWindowEnabled(browser) != 0
             {
                 let mods = winrust_common::shortcuts::current_mods();
-                if handlers::allow_close_tab_globally(msg.hwnd == list, mods)
+                if handlers::allow_close_tab_globally(on_list, mods)
                     && winrust_common::shortcuts::get(winrust_common::shortcuts::Action::ExplorerCloseTab).matches(mods, msg.wParam as u32)
                 {
                     if msg.lParam & (1 << 30) == 0 { tab_close(browser); }
                     continue;
                 }
-                if handlers::allow_close_tab_globally(msg.hwnd == list, mods)
+                if handlers::allow_close_tab_globally(on_list, mods)
                     && winrust_common::shortcuts::get(winrust_common::shortcuts::Action::ExplorerReopenTab).matches(mods, msg.wParam as u32)
                 {
                     if msg.lParam & (1 << 30) == 0 { tab_reopen(browser); }
@@ -247,11 +249,12 @@ fn main() {
                 let list = ST.with_borrow(|st| st.list);
                 let root = GetAncestor(list, GA_ROOT);
                 let dir = cur_dir();
-                if (msg.hwnd == list || desk() && msg.hwnd == root) && dir.is_absolute() && !this_pc(&dir) && !sh::is_portable(&dir) {
+                if (msg.hwnd == list || columns::is_hwnd(msg.hwnd) || desk() && msg.hwnd == root) && dir.is_absolute() && !this_pc(&dir) && !sh::is_portable(&dir) {
                     if msg.lParam & (1 << 30) == 0 { open_term(root, &dir); } // once per press
                     continue;
                 }
             }
+            if matches!(msg.message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) && columns::handle_wheel(&msg) { continue; }
             if matches!(msg.message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) && folder_wheel(&msg) { continue; }
             if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
                 let mods = winrust_common::shortcuts::current_mods();

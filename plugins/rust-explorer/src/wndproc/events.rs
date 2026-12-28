@@ -15,12 +15,12 @@ pub(crate) unsafe fn dispatch_loop_key(msg: &MSG, list: HWND) -> bool {
                 && winrust_common::shortcuts::get(a).matches(winrust_common::shortcuts::MOD_SHIFT, 0x79)
         });
         let root = GetAncestor(msg.hwnd, GA_ROOT);
-        if mods == winrust_common::shortcuts::MOD_SHIFT && shift_f10_free && (msg.hwnd == list || msg.hwnd == root) {
+        if mods == winrust_common::shortcuts::MOD_SHIFT && shift_f10_free && (msg.hwnd == list || columns::is_hwnd(msg.hwnd) || msg.hwnd == root) {
             keyboard_menu(root, list);
             return true;
         }
     }
-    if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) && msg.hwnd == list {
+    if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) && (msg.hwnd == list || columns::is_hwnd(msg.hwnd)) {
         let mods = winrust_common::shortcuts::current_mods();
         if handlers::handle_list_key(GetAncestor(msg.hwnd, GA_ROOT), msg.wParam as u32, mods) {
             return true;

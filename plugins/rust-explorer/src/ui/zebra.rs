@@ -40,6 +40,7 @@ pub(crate) fn toggle() {
     set_in(&dir(), next);
     let main = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |st| st.main_list));
     if !main.is_null() { unsafe { InvalidateRect(main, ptr::null(), 0) }; }
+    crate::columns::restyle();
 }
 
 pub(crate) fn label() -> &'static str {

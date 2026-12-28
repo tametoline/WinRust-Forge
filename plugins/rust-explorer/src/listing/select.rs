@@ -56,6 +56,7 @@ pub(crate) fn small_columns(list: HWND) {
 
 /// (list, current dir, full paths of the selected rows)
 pub(crate) fn selected() -> (HWND, PathBuf, Vec<PathBuf>) {
+    if let Some(res) = columns::selected() { return res; }
     ST.with_borrow(|st| {
         // Drive roots are destinations, not ordinary rows you can cut, rename or delete.
         if this_pc(&st.dir) && !ui::searching() { return (st.list, st.dir.clone(), Vec::new()); }
@@ -102,6 +103,10 @@ pub(crate) unsafe fn select_paths(paths: &[PathBuf]) {
 
 /// Tab restoration is exact even if no selected path survives; ordinary refresh keeps its fallback.
 pub(crate) unsafe fn apply_selection(paths: &[PathBuf], clear_on_miss: bool) {
+    if columns::is_visible() {
+        columns::select_paths(paths);
+        return;
+    }
     let (list, first) = unsafe { set_selection(paths, clear_on_miss) };
     if let Some(first) = first { put(list, LVM_ENSUREVISIBLE, first, 0); }
 }

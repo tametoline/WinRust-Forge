@@ -201,6 +201,7 @@ pub(crate) struct TabDrag {
     pub(crate) moved: bool,
     pub(crate) slot: usize,
     pub(crate) merge: Option<(usize, crate::dual::Side)>,
+    pub(crate) unsplit: bool,
     pub(crate) outside: bool,
     pub(crate) target: HWND,
 }

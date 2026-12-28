@@ -301,6 +301,9 @@ pub(crate) unsafe fn keyboard_menu(h: HWND, list: HWND) {
 
 /// The focused selected row and the screen point under its name; -1 and the list's corner when nothing is selected.
 pub(crate) unsafe fn under_selected(list: HWND) -> (isize, POINT) {
+    if columns::is_visible() {
+        return (-1, columns::context_menu_pos());
+    }
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     let i = put(list, LVM_GETNEXTITEM, usize::MAX, (LVNI_FOCUSED | LVNI_SELECTED) as isize);
     let mut r = RECT { left: LVIR_LABEL as i32, ..std::mem::zeroed() };

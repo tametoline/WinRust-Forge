@@ -205,6 +205,10 @@ pub(super) fn shell_select(h: isize, p: PathBuf) {
 
 /// Selects and scrolls to the row called `name` in the current folder.
 pub(super) fn select_row(name: &str) {
+    if columns::is_visible() {
+        columns::select_name(name);
+        return;
+    }
     let (list, i) = ST.with_borrow(|st| (st.list, st.rows.iter().position(|r| r.name.eq_ignore_ascii_case(name))));
     let Some(i) = i else { return };
     unsafe {

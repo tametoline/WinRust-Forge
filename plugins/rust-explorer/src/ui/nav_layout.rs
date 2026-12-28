@@ -60,6 +60,10 @@ pub(crate) unsafe fn layout_nav_and_list(cw: i32, ch: i32) {
         if !splitter.is_null() { SetWindowPos(splitter, ptr::null_mut(), sep_x, top, sep_w, h, flags); }
         if !main_list.is_null() { SetWindowPos(main_list, ptr::null_mut(), act_x, list_y, act_w, list_h, flags); }
         if !glist.is_null() { SetWindowPos(glist, ptr::null_mut(), act_x, list_y, act_w, list_h, flags); }
+        let col_wnd = crate::columns::window();
+        if !col_wnd.is_null() && crate::columns::is_visible() {
+            SetWindowPos(col_wnd, ptr::null_mut(), act_x, list_y, act_w, list_h, flags);
+        }
         if !p_main.is_null() { SetWindowPos(p_main, ptr::null_mut(), ptr_x, list_y, ptr_w, list_h, flags); }
         if !p_glist.is_null() { SetWindowPos(p_glist, ptr::null_mut(), ptr_x, list_y, ptr_w, list_h, flags); }
         if main_details {
@@ -119,7 +123,8 @@ pub(crate) unsafe fn layout_nav_and_list(cw: i32, ch: i32) {
     let main_suppressed = live && active_list == main_list;
     if main_details && new_client_w < old_client_w { fit_browser_columns_opt(main_list, new_client_w, main_suppressed); }
     let list_flags = SWP_NOZORDER | SWP_NOACTIVATE | if live { SWP_NOCOPYBITS } else { 0 };
-    let count = 1 + (!main_list.is_null() as i32) + (!glist.is_null() as i32) + (!side.is_null() as i32);
+    let col_wnd = if crate::columns::is_visible() { crate::columns::window() } else { ptr::null_mut() };
+    let count = 1 + (!main_list.is_null() as i32) + (!glist.is_null() as i32) + (!side.is_null() as i32) + (!col_wnd.is_null() as i32);
     let mut hdwp = BeginDeferWindowPos(count);
     if !hdwp.is_null() {
         hdwp = DeferWindowPos(hdwp, nav, ptr::null_mut(), 0, top, nw, h, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -132,12 +137,16 @@ pub(crate) unsafe fn layout_nav_and_list(cw: i32, ch: i32) {
         if !hdwp.is_null() && !glist.is_null() {
             hdwp = DeferWindowPos(hdwp, glist, ptr::null_mut(), lx, top, new_list_w, h, list_flags);
         }
+        if !hdwp.is_null() && !col_wnd.is_null() {
+            hdwp = DeferWindowPos(hdwp, col_wnd, ptr::null_mut(), lx, top, new_list_w, h, list_flags);
+        }
         if !hdwp.is_null() { EndDeferWindowPos(hdwp); }
     } else {
         MoveWindow(nav, 0, top, nw, h, 1);
         if !side.is_null() { MoveWindow(side, cw - dw, top, dw, h, 1); }
         if !main_list.is_null() { MoveWindow(main_list, lx, top, new_list_w, h, 1); }
         if !glist.is_null() { MoveWindow(glist, lx, top, new_list_w, h, 1); }
+        if !col_wnd.is_null() { MoveWindow(col_wnd, lx, top, new_list_w, h, 1); }
     }
     // A height change or a pane can add/remove the scrollbar. Refit Details columns only in Details view,
     // and preserve Small Icons / List column spacing after resizing (#3611).

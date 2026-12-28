@@ -36,6 +36,10 @@ fn shift_anchor_stays_on_the_plain_click_even_when_focus_moves_and_a_header_has_
 /// The list is sorted by Size and folder sizes keep arriving: sort again. Nothing to do in the thumbnail views, where
 /// sizes are not listed. False = a name box is open; its row must not move, so the caller tries again later.
 pub(crate) fn resort_by_size(list: HWND) -> bool {
+    if columns::is_visible() {
+        columns::resort_active_from_st();
+        return true;
+    }
     if ST.with_borrow(|st| st.thumbs || st.grouped_icons) { return true; }
     if unsafe { SendMessageW(list, LVM_GETEDITCONTROL, 0, 0) } != 0 { return false; }
     let n = resort(list, 3, SORT_ASC.load(Relaxed));
@@ -88,7 +92,8 @@ pub(crate) fn sort_column(h: HWND, list: HWND, c: usize, asc: bool) {
     unsafe { InvalidateRect(put(list, LVM_GETHEADER, 0, 0) as HWND, ptr::null(), 0) }; // the header repaints only the clicked column by itself
     // a new era would also stop a search still streaming in
     if !search_live() { pictures::renumber(); }
-    if ST.with_borrow(|st| st.thumbs) && !viewmode::list() { unsafe { ui::thumb_spacing(list) }; } // rows moved: fit their labels again
+    if columns::is_visible() { columns::resort_active(c, asc); }
+    if ST.with_borrow(|st| st.thumbs) && !viewmode::list() && !viewmode::columns() { unsafe { ui::thumb_spacing(list) }; } // rows moved: fit their labels again
     put(list, LVM_REDRAWITEMS, 0, n as isize - 1);
     if c == 3 && !desk() { calc_dir_folder_sizes(h, true, None); }
     if !desk() { unsafe { ui::status_dirty(h) }; } // it names the sort order

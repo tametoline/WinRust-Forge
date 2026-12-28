@@ -81,8 +81,15 @@ fn load_with(h: HWND, dir: PathBuf, ready: Option<Ready>) {
         return
     };
     if let Some((base_view, has_own_view)) = folder_view {
-        // a view picked in an archive is not remembered: it stays until the window goes elsewhere
-        if moved || !in_zip() {
+        // Keep Column View on same-dir reloads (F5, paste, delete, rename, sort) and on in-hierarchy moves
+        // (Backspace / Up button / address-bar breadcrumb into a parent or open column).
+        let keep_columns = viewmode::columns()
+            && columns::eligible(&dir)
+            && (!moved || columns::is_related_to_open(&dir));
+        if keep_columns {
+            apply_folder_view(viewmode::COLUMN_SIZE, true);
+        } else if moved || !in_zip() {
+            // a view picked in an archive is not remembered: it stays until the window goes elsewhere
             let (thumbs, size) = auto_view::resolve_view_for_rows(&dir, base_view, has_own_view, &rows);
             apply_folder_view(size, thumbs);
         }
@@ -131,8 +138,9 @@ pub(super) fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTim
     let home_page = is_home(&dir);
     let pc_page = this_pc(&dir);
     let by = if home_page || pc_page { None } else { group_by(&dir) };
-    let list_mode = thumbs && viewmode::list() && !pc_page;
-    let grouped_icons = thumbs && !list_mode && (by.is_some() || home_page || pc_page);
+    let col_mode = thumbs && viewmode::columns() && columns::eligible(&dir) && !dual::is_temp_swapped();
+    let list_mode = thumbs && viewmode::list() && !pc_page && !col_mode;
+    let grouped_icons = thumbs && !list_mode && !col_mode && (by.is_some() || home_page || pc_page);
     let smart_sizes = smart::enabled() && can_calc_folder_sizes(&dir);
     // A background read could have filled these from the timestamp cache just before Enable.
     if smart_sizes {
@@ -146,7 +154,7 @@ pub(super) fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTim
         group_titles(&rows, by)
     };
     let _frozen = (!same && !desk()).then(|| ui::freeze(h)).flatten(); // another folder comes up in one piece
-    let mut hidden = if grouped_icons || list_mode { vec![] } else { insert_headers(&mut rows, &groups, &collapsed) };
+    let mut hidden = if grouped_icons || list_mode || col_mode { vec![] } else { insert_headers(&mut rows, &groups, &collapsed) };
     SEEN_CHANGE.set(seen);
     if !desk() {
         before_load(same);
@@ -192,9 +200,24 @@ pub(super) fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTim
     let _guard_group = ui::layout_guard(glist);
     if !desk() {
         unsafe {
-            if grouped_icons { ShowWindow(main_list, SW_HIDE); ShowWindow(glist, SW_SHOW); }
-            else { ShowWindow(glist, SW_HIDE); ShowWindow(main_list, SW_SHOW); }
-            if old_active != list && GetFocus() == old_active { SetFocus(list); }
+            if col_mode {
+                let was_cols = columns::is_visible();
+                let col_rows = ST.with_borrow(|st| st.rows.clone());
+                ShowWindow(main_list, SW_HIDE);
+                ShowWindow(glist, SW_HIDE);
+                columns::sync_to_dir(h, &dir, &col_rows);
+                let col_w = columns::window();
+                let cur_focus = GetFocus();
+                if !col_w.is_null() && cur_focus != edit && (!was_cols || cur_focus == old_active || cur_focus == main_list || cur_focus == glist || cur_focus == h) {
+                    SetFocus(col_w);
+                }
+            } else if !dual::is_temp_swapped() {
+                let was_cols = columns::is_visible();
+                columns::set_visible(h, false);
+                if grouped_icons { ShowWindow(main_list, SW_HIDE); ShowWindow(glist, SW_SHOW); }
+                else { ShowWindow(glist, SW_HIDE); ShowWindow(main_list, SW_SHOW); }
+                if (old_active != list && GetFocus() == old_active) || (was_cols && GetFocus() == columns::window()) { SetFocus(list); }
+            }
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(h, &mut cr);
             ui::layout_children(cr.right, cr.bottom);

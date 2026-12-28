@@ -212,11 +212,40 @@ pub(super) fn tab_context_menu(h: HWND, idx: usize) {
     }
 }
 
+/// Tracks a standalone Sort popup (Name / Date modified / Type / Size + Ascending / Descending) for Column View headers.
+/// Returns `Some((new_col, new_asc))` when the user picks an item.
+pub(crate) fn track_column_sort_menu(h: HWND, cur_col: usize, cur_asc: bool, at: Option<POINT>) -> Option<(usize, bool)> {
+    let id = unsafe {
+        let m = CreatePopupMenu();
+        let cols = [
+            (0usize, "\u{E8D2}", t!("По имени", "Name", ar: "الاسم", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", uk: "За назвою", de: "Name", pl: "Nazwa")),
+            (1, "\u{E787}", t!("По дате изменения", "Date modified", ar: "تاريخ التعديل", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期", uk: "За датою зміни", pl: "Data modyfikacji")),
+            (2, "\u{E7C3}", t!("По типу", "Type", ar: "النوع", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", fr: "Type", tr: "Tür", tw: "類型", uk: "За типом", pl: "Typ")),
+            (3, "\u{E9D9}", t!("По размеру", "Size", ar: "الحجم", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", uk: "За розміром", pl: "Rozmiar")),
+        ];
+        for (c, glyph, lbl) in cols { menu::item(m, 20 + c, glyph, lbl, cur_col == c); }
+        menu::sep(m);
+        menu::item(m, 30, "\u{E74A}", t!("По возрастанию", "Ascending", ar: "تصاعدي", ja: "昇順", pt: "Crescente", zh: "升序", es: "Ascendente", de: "Aufsteigend", fr: "Croissant", tr: "Artan", tw: "遞增", uk: "За зростанням", pl: "Rosnąco"), cur_asc);
+        menu::item(m, 31, "\u{E74B}", t!("По убыванию", "Descending", ar: "تنازلي", ja: "降順", pt: "Decrescente", zh: "降序", es: "Descendente", de: "Absteigend", fr: "Décroissant", tr: "Azalan", tw: "遞減", uk: "За спаданням", pl: "Malejąco"), !cur_asc);
+        menu::track_at(h, m, at)
+    };
+    match id {
+        20..=23 => Some(folders::pick_sort_col(cur_col, cur_asc, id as usize - 20)),
+        30 | 31 => {
+            let asc = id == 30;
+            folders::set_col_asc(cur_col, asc);
+            Some((cur_col, asc))
+        }
+        _ => None,
+    }
+}
+
 /// The toolbar's Sort menu: Name / Date modified / Type / Size, Ascending / Descending, and Group by.
 pub(super) fn sort_menu(h: HWND, at: Option<POINT>) {
     let dir = cur_dir();
     let searching = ui::searching();
     if this_pc(&dir) && !searching { return; }
+    let in_cols = columns::is_visible();
     let id = unsafe {
         let m = CreatePopupMenu();
         let (col, asc) = (SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
@@ -230,7 +259,7 @@ pub(super) fn sort_menu(h: HWND, at: Option<POINT>) {
         menu::sep(m);
         menu::item(m, 30, "\u{E74A}", t!("По возрастанию", "Ascending", ar: "تصاعدي", ja: "昇順", pt: "Crescente", zh: "升序", es: "Ascendente", de: "Aufsteigend", fr: "Croissant", tr: "Artan", tw: "遞增", uk: "За зростанням", pl: "Rosnąco"), asc);
         menu::item(m, 31, "\u{E74B}", t!("По убыванию", "Descending", ar: "تنازلي", ja: "降順", pt: "Decrescente", zh: "降序", es: "Descendente", de: "Absteigend", fr: "Décroissant", tr: "Azalan", tw: "遞減", uk: "За спаданням", pl: "Malejąco"), !asc);
-        if !searching && !is_home(&dir) && !sh::is_portable(&dir) {
+        if !searching && !in_cols && !is_home(&dir) && !sh::is_portable(&dir) {
             menu::sep(m);
             let cur_group = group_by(&dir);
             let group = CreatePopupMenu();
@@ -252,6 +281,16 @@ pub(super) fn sort_menu(h: HWND, at: Option<POINT>) {
                 (col, asc)
             };
             sort_column(h, ST.with_borrow(|st| st.list), col, asc);
+        }
+        20..=23 if in_cols => {
+            let (col, asc) = folders::pick_sort_col(SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed), id as usize - 20);
+            columns::sort_active_column(h, col, asc);
+        }
+        30 | 31 if in_cols => {
+            let col = SORT_COL.load(Relaxed);
+            let asc = id == 30;
+            folders::set_col_asc(col, asc);
+            columns::sort_active_column(h, col, asc);
         }
         20..=23 => {
             let (col, asc) = folders::pick_sort_col(SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed), id as usize - 20);

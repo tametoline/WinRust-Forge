@@ -91,6 +91,7 @@ pub(crate) struct PartnerPane {
     pub(crate) thumb_px: i32,
     pub(crate) small_on: bool,
     pub(crate) list_on: bool,
+    pub(crate) columns_on: bool,
     pub(crate) seen_change: Option<SystemTime>,
     pub(crate) searching: Option<String>,
     pub(crate) loaded: bool,
@@ -120,6 +121,7 @@ impl PartnerPane {
             thumb_px: thumb(),
             small_on: viewmode::small(),
             list_on: viewmode::list(),
+            columns_on: viewmode::columns(),
             seen_change: None,
             searching: None,
             loaded: false,
@@ -190,7 +192,7 @@ pub(crate) fn sync_live_thumb_px() {
         if st.thumbs && !viewmode::compact_icon() { thumb().max(0) as u32 } else { 0 }
     }));
     let b = DUAL.with(|c| c.try_borrow().ok().and_then(|d| d.partner.as_ref().map(|p| {
-        if p.thumbs && !p.small_on && !p.list_on { p.thumb_px.max(0) as u32 } else { 0 }
+        if p.thumbs && !p.small_on && !p.list_on && !p.columns_on { p.thumb_px.max(0) as u32 } else { 0 }
     })).unwrap_or(0));
     DUAL_LIVE_PX.store((a as u64) | ((b as u64) << 32), Relaxed);
 }
@@ -203,7 +205,7 @@ pub(crate) fn both_panes_show_thumbs() -> bool {
     let active_on = ST.with(|c| c.try_borrow().is_ok_and(|st| st.thumbs && !viewmode::compact_icon()));
     let partner_on = DUAL.with(|c| {
         c.try_borrow()
-            .is_ok_and(|d| d.partner.as_ref().is_some_and(|p| p.thumbs && !p.small_on && !p.list_on))
+            .is_ok_and(|d| d.partner.as_ref().is_some_and(|p| p.thumbs && !p.small_on && !p.list_on && !p.columns_on))
     });
     active_on && partner_on
 }
@@ -217,7 +219,7 @@ pub(crate) fn partner_thumb_target() -> Option<(isize, bool, i32, HWND, bool)> {
         c.try_borrow().ok().and_then(|d| {
             let p = d.partner.as_ref()?;
             let himl = if p.grouped_icons { p.ghiml } else { p.himl };
-            let active_thumbs = p.thumbs && !p.small_on && !p.list_on;
+            let active_thumbs = p.thumbs && !p.small_on && !p.list_on && !p.columns_on;
             Some((himl, p.grouped_icons, p.thumb_px, p.list, active_thumbs))
         })
     })
@@ -488,6 +490,8 @@ fn swap_st_and_partner() -> bool {
             p.small_on = old_small;
             let old_list = viewmode::swap_list(p.list_on);
             p.list_on = old_list;
+            let old_cols = viewmode::swap_columns(p.columns_on);
+            p.columns_on = old_cols;
             let old_thumbs = THUMBS.swap(st.thumbs, Relaxed);
             let _ = old_thumbs;
             let old_seen = SEEN_CHANGE.replace(p.seen_change);
@@ -624,6 +628,11 @@ pub(crate) unsafe fn reapply_icons_only() {
     });
 }
 
+/// True while `PARTNER` is temporarily swapped into `ST` (e.g. during painting, drop queries, or loading partner).
+pub(crate) fn is_temp_swapped() -> bool {
+    DUAL.with(|c| c.try_borrow().is_ok_and(|d| d.temp_swapped))
+}
+
 /// Permanently switches active focus to the partner pane (`O(1)` swap, zero reload).
 pub(crate) unsafe fn activate_partner(h: HWND) -> bool {
     if !is_visible() {
@@ -637,6 +646,29 @@ pub(crate) unsafe fn activate_partner(h: HWND) -> bool {
     if !swap_st_and_partner() {
         return false;
     }
+    let (thumbs, dir, rows, main_list, glist, grouped_icons) = ST.with_borrow(|st| {
+        (st.thumbs, st.dir.clone(), st.rows.clone(), st.main_list, st.glist, st.grouped_icons)
+    });
+    let col_mode = thumbs && viewmode::columns() && columns::eligible(&dir);
+    let was_cols = columns::is_visible();
+    if col_mode {
+        if !main_list.is_null() { ShowWindow(main_list, SW_HIDE); }
+        if !glist.is_null() { ShowWindow(glist, SW_HIDE); }
+        columns::sync_to_dir(h, &dir, &rows);
+        show_partner_widgets();
+        relayout_main(h);
+    } else if was_cols {
+        columns::set_visible(h, false);
+        if grouped_icons {
+            if !main_list.is_null() { ShowWindow(main_list, SW_HIDE); }
+            if !glist.is_null() { ShowWindow(glist, SW_SHOW); }
+        } else {
+            if !glist.is_null() { ShowWindow(glist, SW_HIDE); }
+            if !main_list.is_null() { ShowWindow(main_list, SW_SHOW); }
+        }
+        show_partner_widgets();
+        relayout_main(h);
+    }
     sync_live_thumb_px();
     sync_chrome_to_active(h, old_list);
     true
@@ -647,9 +679,9 @@ pub(crate) unsafe fn toggle_active_pane(h: HWND) -> bool {
     if !activate_partner(h) {
         return false;
     }
-    let list = ST.with_borrow(|st| st.list);
-    if !list.is_null() {
-        SetFocus(list);
+    let target = if columns::is_visible() { columns::window() } else { ST.with_borrow(|st| st.list) };
+    if !target.is_null() {
+        SetFocus(target);
     }
     true
 }
@@ -873,6 +905,7 @@ unsafe fn populate_partner(h: HWND, partner_tab_idx: usize) {
     if !swap_st_and_partner() {
         return;
     }
+    DUAL.with_borrow_mut(|d| d.temp_swapped = true);
     // Load the partner folder using the full existing pipeline (view mode, sort, columns, groups, icons).
     listing::load(h, dir);
     // Reset any in-flight marks on the swapped-out active pane so neither pane has stranded requests.
@@ -890,6 +923,7 @@ unsafe fn populate_partner(h: HWND, partner_tab_idx: usize) {
     });
     let _ = swap_st_and_partner();
     DUAL.with_borrow_mut(|d| {
+        d.temp_swapped = false;
         if let Some(p) = d.partner.as_mut() {
             p.loaded = true;
         }
@@ -1021,9 +1055,9 @@ pub(crate) unsafe fn unsplit_to(h: HWND, focus_tab: Option<usize>) {
         InvalidateRect(tab, ptr::null(), 0);
     }
     relayout_main(h);
-    let list = ST.with_borrow(|st| st.list);
-    if !list.is_null() {
-        SetFocus(list);
+    let target = if columns::is_visible() { columns::window() } else { ST.with_borrow(|st| st.list) };
+    if !target.is_null() {
+        SetFocus(target);
     }
 }
 
@@ -1039,9 +1073,9 @@ pub(crate) unsafe fn before_tab_select(h: HWND, i: usize) -> bool {
     if is_visible() && partner_tab() == Some(i) {
         let ok = activate_partner(h);
         if ok {
-            let list = ST.with_borrow(|st| st.list);
-            if !list.is_null() {
-                SetFocus(list);
+            let target = if columns::is_visible() { columns::window() } else { ST.with_borrow(|st| st.list) };
+            if !target.is_null() {
+                SetFocus(target);
             }
         }
         return ok;
@@ -1205,7 +1239,7 @@ pub(crate) unsafe fn refresh_partner(h: HWND, force: bool) {
         if let Some(p) = d.partner.as_mut() && p.dir == dir {
             // Preserve valid thumbnail slots and resolved icons across in-place partner refreshes.
             let p_himl = if p.grouped_icons { p.ghiml } else { p.himl };
-            if p.thumbs && !p.small_on && !p.list_on && p_himl != 0 {
+            if p.thumbs && !p.small_on && !p.list_on && !p.columns_on && p_himl != 0 {
                 listing::pictures::carry_for(p_himl, &p.rows, &mut fresh);
             }
             let prev_icons: std::collections::HashMap<&str, (bool, i32)> = p

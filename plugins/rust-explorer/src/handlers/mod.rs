@@ -13,6 +13,10 @@ thread_local! { static LOOKING: std::cell::Cell<Option<(isize, usize)>> = const 
 
 thread_local! { static TYPED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) }; } // the last letter of a name typed in the list
 
+pub(crate) fn note_typed() {
+    TYPED.set(Some(std::time::Instant::now()));
+}
+
 /// A row drawn without its picture: the rows on screen are looked up once this drawing is over.
 pub(crate) fn look_soon(list: HWND, row: usize) {
     if LOOKING.replace(Some((list as isize, row))).is_none() && unsafe { PostMessageW(GetParent(list), WM_LOOK, 0, 0) } == 0 { LOOKING.set(None); }

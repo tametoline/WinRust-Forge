@@ -116,7 +116,7 @@ pub(super) fn virtual_drop_effect(allowed: DROPEFFECT) -> DROPEFFECT {
 }
 
 /// What lies under a drop: a folder (its folder), the Recycle Bin, or a file to run with the dropped files (#1055).
-pub(super) enum DropAt { Folder(PathBuf), Bin(PathBuf), File(PathBuf) }
+pub(crate) enum DropAt { Folder(PathBuf), Bin(PathBuf), File(PathBuf) }
 
 impl DropAt {
     pub(super) fn path(&self) -> &Path {

@@ -15,7 +15,10 @@ use plan::{Item, key, name_of};
 pub(super) fn start(h: HWND) {
     let (list, _, paths) = selected();
     if paths.len() < 2 || paths.iter().any(sh::is_portable) { // a phone's files have no path to rename: one at a time, by the shell
-        
+        if columns::is_visible() {
+            columns::begin_inline_rename(h);
+            return;
+        }
         if let Some(i) = rename_row(list) { unsafe { SetFocus(list) }; put(list, LVM_EDITLABELW, i, 0); }
         return;
     }

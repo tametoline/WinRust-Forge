@@ -195,10 +195,11 @@ pub(crate) unsafe fn handle_list_key(h: HWND, vk: u32, mods: u32) -> bool {
         return true;
     }
     if mods == (sc::MOD_CONTROL | sc::MOD_SHIFT) {
-        if !desk() && matches!(vk, 0x31..=0x36) {
+        if !desk() && matches!(vk, 0x31..=0x37) {
             match vk {
                 0x35 => set_list(h),
                 0x36 => set_thumbs(h, false),
+                0x37 => set_columns(h),
                 _ => set_thumb_size(h, [256, 96, 48, viewmode::SMALL][vk as usize - 0x31]),
             }
             return true;
@@ -224,6 +225,10 @@ pub(crate) unsafe fn handle_list_key(h: HWND, vk: u32, mods: u32) -> bool {
                 return true;
             }
             0x41 => {
+                if columns::is_visible() {
+                    columns::select_all();
+                    return true;
+                }
                 unsafe { ui::checks::mark_all(list, true) };
                 // without a row in focus, as in a folder just opened, the list does not report Enter
                 if put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize) < 0 {

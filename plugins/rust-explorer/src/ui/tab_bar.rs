@@ -350,7 +350,7 @@ pub(crate) fn dragged_tab_bounds(tabs: &[RECT], d: &TabDrag, from_pinned: bool, 
     let w = d.tab_w.max(sc(44));
     let raw_l = d.x - d.grab_dx;
     if let (Some(f), Some(l)) = (vis_first, vis_last) {
-        let overshoot = (w * 15) / 100;
+        let overshoot = if d.unsplit { (w * 28) / 100 } else { (w * 15) / 100 };
         let min_l = tabs[f].left - overshoot;
         let max_l = tabs[l].right - w + overshoot;
         let cl = raw_l.clamp(min_l, max_l.max(min_l));
@@ -360,8 +360,9 @@ pub(crate) fn dragged_tab_bounds(tabs: &[RECT], d: &TabDrag, from_pinned: bool, 
     }
 }
 
-/// Updates live tab reordering (`d.slot`) and Edge-style near-edge dual-pane merge state (`d.merge`).
-/// Pure geometry/state-machine helper (no Win32 calls) so every transition is deterministically unit-tested.
+/// Updates live tab reordering (`d.slot`), Edge-style near-edge dual-pane merge state (`d.merge`),
+/// and pull-apart dual-pane unsplit state (`d.unsplit`).
+#[cfg(test)]
 pub(crate) fn update_tab_drag(
     d: &mut TabDrag,
     tabs: &[RECT],
@@ -369,6 +370,21 @@ pub(crate) fn update_tab_drag(
     from_pinned: bool,
     pinned_count: usize,
 ) {
+    update_tab_drag_with_split(d, tabs, cw, from_pinned, pinned_count, None);
+}
+
+/// Updates live tab reordering (`d.slot`), Edge-style near-edge dual-pane merge state (`d.merge`),
+/// and pull-apart dual-pane unsplit state (`d.unsplit`) with awareness of the current `split` pair.
+/// Pure geometry/state-machine helper (no Win32 calls) so every transition is deterministically unit-tested.
+pub(crate) fn update_tab_drag_with_split(
+    d: &mut TabDrag,
+    tabs: &[RECT],
+    cw: i32,
+    from_pinned: bool,
+    pinned_count: usize,
+    split: Option<crate::dual::SplitPair>,
+) {
+    d.unsplit = false;
     let len = tabs.len();
     if d.from >= len || len == 0 {
         d.merge = None;
@@ -441,12 +457,11 @@ pub(crate) fn update_tab_drag(
                 let target_real = real_tab_at_visual_slot(next_vslot, d.from, d.slot);
                 if target_real != d.from {
                     d.merge = Some((target_real, crate::dual::Side::Left));
-                    return;
                 }
             }
         }
     }
-    if d.slot > vis_first {
+    if d.merge.is_none() && d.slot > vis_first {
         let prev_vslot = d.slot - 1;
         let pr = tabs[prev_vslot];
         if pr.right > pr.left {
@@ -458,6 +473,34 @@ pub(crate) fn update_tab_drag(
                     d.merge = Some((target_real, crate::dual::Side::Right));
                 }
             }
+        }
+    }
+
+    // Suppress no-op self-merge onto the same side of the tab we are ALREADY joined with,
+    // while keeping opposite-side swaps (Left <-> Right) and merges with a 3rd tab armed.
+    if let Some(sp) = split
+        && sp.contains(d.from)
+        && let Some((target, side)) = d.merge
+        && sp.contains(target)
+    {
+        let already_same_side = (d.from == sp.left && side == crate::dual::Side::Left)
+            || (d.from == sp.right && side == crate::dual::Side::Right);
+        if already_same_side {
+            d.merge = None;
+        }
+    }
+
+    // 3. Pull-apart Dual-Pane unsplit: dragging either joined half away from its partner (left half pulled left,
+    //    right half pulled right, or moved to another slot without re-merging) arms clean in-place unsplit.
+    if let Some(sp) = split
+        && sp.contains(d.from)
+        && d.merge.is_none()
+    {
+        let pull = sc(24);
+        let pulled_apart = (d.from == sp.right && d.x - d.x0 >= pull)
+            || (d.from == sp.left && d.x0 - d.x >= pull);
+        if d.slot != d.from || pulled_apart {
+            d.unsplit = true;
         }
     }
 }
@@ -741,7 +784,7 @@ mod tests {
         for grab_dx in [12, 100, 188] {
             let mut d = TabDrag {
                 from: 0, x0: 12 + grab_dx, y0: 20, grab_dx, tab_w: 200,
-                x: 12 + grab_dx, y: 20, moved: true, slot: 0, merge: None, outside: false, target: ptr::null_mut(),
+                x: 12 + grab_dx, y: 20, moved: true, slot: 0, merge: None, unsplit: false, outside: false, target: ptr::null_mut(),
             };
 
             // 1. Cursor still inside T0 / gap (before T1.left = 216): neither merge nor reorder
@@ -785,7 +828,7 @@ mod tests {
         let tabs = [rc(12, 8, 212, 36), rc(216, 8, 416, 36)];
         let mut d = TabDrag {
             from: 0, x0: 180, y0: 20, grab_dx: 168, tab_w: 200,
-            x: 180, y: 20, moved: true, slot: 0, merge: None, outside: false, target: ptr::null_mut(),
+            x: 180, y: 20, moved: true, slot: 0, merge: None, unsplit: false, outside: false, target: ptr::null_mut(),
         };
         // Cursor onto T1's left edge [216..266] -> [T0 | T1]
         d.x = 225;
@@ -820,10 +863,46 @@ mod tests {
         let tabs = [rc(12, 8, 148, 36), rc(152, 8, 288, 36), rc(302, 8, 502, 36), rc(506, 8, 706, 36)];
         let mut d = TabDrag {
             from: 2, x0: 402, y0: 20, grab_dx: 100, tab_w: 200,
-            x: 220, y: 20, moved: true, slot: 2, merge: None, outside: false, target: ptr::null_mut(),
+            x: 220, y: 20, moved: true, slot: 2, merge: None, unsplit: false, outside: false, target: ptr::null_mut(),
         };
         update_tab_drag(&mut d, &tabs, 900, false, 2);
         assert_eq!((d.slot, d.merge), (2, None), "unpinned tab must stay in unpinned partition");
+    }
+
+    #[test]
+    fn pulling_apart_dual_pane_tab_arms_unsplit_both_ways() {
+        set_dpi(96);
+        // Two fused split tabs [T0 | T1] at [12..214] and [214..416]
+        let tabs = [rc(12, 8, 214, 36), rc(214, 8, 416, 36)];
+        let pair = Some(crate::dual::SplitPair { left: 0, right: 1, ratio: 500 });
+
+        // Pulling right half (T1) rightward away from T0 by >= 24px arms unsplit cleanly
+        let mut r = TabDrag {
+            from: 1, x0: 300, y0: 20, grab_dx: 86, tab_w: 202,
+            x: 310, y: 20, moved: true, slot: 1, merge: None, unsplit: false, outside: false, target: ptr::null_mut(),
+        };
+        update_tab_drag_with_split(&mut r, &tabs, 900, false, 0, pair);
+        assert!(!r.unsplit, "small nudge should not unsplit");
+        r.x = 330;
+        update_tab_drag_with_split(&mut r, &tabs, 900, false, 0, pair);
+        assert!(r.unsplit && r.slot == 1 && r.merge.is_none());
+        // Pulling back next to T0 cancels unsplit
+        r.x = 305;
+        update_tab_drag_with_split(&mut r, &tabs, 900, false, 0, pair);
+        assert!(!r.unsplit);
+
+        // Pulling left half (T0) leftward away from T1 by >= 24px arms unsplit cleanly
+        let mut l = TabDrag {
+            from: 0, x0: 100, y0: 20, grab_dx: 88, tab_w: 202,
+            x: 70, y: 20, moved: true, slot: 0, merge: None, unsplit: false, outside: false, target: ptr::null_mut(),
+        };
+        update_tab_drag_with_split(&mut l, &tabs, 900, false, 0, pair);
+        assert!(l.unsplit && l.slot == 0 && l.merge.is_none());
+
+        // Dragging T0 slightly onto T1's left edge (already the same [T0 | T1] orientation) must NOT arm a misleading merge
+        l.x = 225;
+        update_tab_drag_with_split(&mut l, &tabs, 900, false, 0, pair);
+        assert_eq!(l.merge, None);
     }
 
     #[test]

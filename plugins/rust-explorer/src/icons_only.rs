@@ -86,6 +86,7 @@ pub(crate) fn apply(h: HWND) {
         }
         dual::reapply_icons_only();
     }
+    columns::on_icons_only_changed();
     details::refresh();
 }
 

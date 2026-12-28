@@ -173,6 +173,10 @@ pub(super) fn create_entry(h: HWND, dir: &PathBuf, folder: bool) {
 pub(super) fn rename_new(name: Option<String>) {
     let Some(name) = name else { return };
     select_row(&name);
+    if columns::is_visible() {
+        columns::begin_inline_rename_current();
+        return;
+    }
     let (list, i) = ST.with_borrow(|st| (st.list, st.rows.iter().position(|r| r.name.eq_ignore_ascii_case(&name))));
     if let Some(i) = i { unsafe { SetFocus(list); } put(list, LVM_EDITLABELW, i, 0); }
 }

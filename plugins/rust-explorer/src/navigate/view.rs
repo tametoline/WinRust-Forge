@@ -6,11 +6,13 @@ use super::w;
 /// Applies a folder's saved view `(thumbs, logical size)` to this window's list controls before rows are loaded.
 /// Never writes to disk; navigation only reads what the folder remembers.
 pub(crate) fn apply_folder_view(size: i32, thumbs: bool) {
+    let col_mode = thumbs && size == viewmode::COLUMN_SIZE;
     let list_mode = thumbs && size == viewmode::LIST_SIZE;
+    viewmode::columns_set(col_mode);
     viewmode::list_set(list_mode);
     THUMBS.store(thumbs, Relaxed);
     ST.with_borrow_mut(|st| st.thumbs = thumbs);
-    if list_mode {
+    if col_mode || list_mode {
         viewmode::size_set(size);
         cancel_dir_sizes();
         return;
@@ -51,7 +53,7 @@ pub(crate) fn apply_folder_view(size: i32, thumbs: bool) {
 /// The window came to a monitor with another scaling: the pictures are asked for again at their new size. Call before
 /// `ui::restyle`, which spaces them. A search still streaming in keeps its size: new pictures would stop it.
 pub(crate) fn rescale_thumbs() {
-    if !ST.with_borrow(|st| st.thumbs) || viewmode::list() || ui::sc(view_size()) == thumb() || search_live() { return; }
+    if !ST.with_borrow(|st| st.thumbs) || viewmode::list() || viewmode::columns() || ui::sc(view_size()) == thumb() || search_live() { return; }
     reset_thumbs();
     apply_folder_view(view_size(), true);
 }
@@ -65,6 +67,7 @@ fn toggle_view_opt(h: HWND, persist: bool) {
     ui::smooth_scroll::cancel_all();
     let keep = chosen();
     let on = ST.with_borrow_mut(|st| { st.thumbs = !st.thumbs; st.thumbs });
+    viewmode::columns_set(false);
     viewmode::list_set(false);
     viewmode::size_set(view_size());
     THUMBS.store(on, Relaxed);
@@ -81,11 +84,32 @@ pub(crate) fn set_list(h: HWND) {
     ui::smooth_scroll::cancel_all();
     let keep = chosen();
     if !ui::searching() && !in_zip() { folders::remember_view(h, &cur_dir(), (true, viewmode::LIST_SIZE)); }
-    let (on, was_list) = ST.with_borrow_mut(|st| { let prev = st.thumbs; st.thumbs = true; (prev, viewmode::list()) });
+    let (on, was_list, was_cols) = ST.with_borrow_mut(|st| { let prev = st.thumbs; st.thumbs = true; (prev, viewmode::list(), viewmode::columns()) });
     THUMBS.store(true, Relaxed);
+    viewmode::columns_set(false);
     viewmode::list_set(true);
     viewmode::size_set(viewmode::LIST_SIZE);
-    if !on || !was_list {
+    if !on || !was_list || was_cols {
+        cancel_dir_sizes();
+        relist(h);
+    }
+    choose_again(&keep);
+}
+
+/// Switches the folder window to macOS Finder-style Column view (Miller Columns, `Ctrl+Shift+7`).
+pub(crate) fn set_columns(h: HWND) {
+    let dir = cur_dir();
+    if desk() || !columns::eligible(&dir) { return; }
+    super::zoom::cancel_pending(h);
+    ui::smooth_scroll::cancel_all();
+    let keep = chosen();
+    if !ui::searching() && !in_zip() { folders::remember_view(h, &dir, (true, viewmode::COLUMN_SIZE)); }
+    let (on, was_cols) = ST.with_borrow_mut(|st| { let prev = st.thumbs; st.thumbs = true; (prev, viewmode::columns()) });
+    THUMBS.store(true, Relaxed);
+    viewmode::list_set(false);
+    viewmode::columns_set(true);
+    viewmode::size_set(viewmode::COLUMN_SIZE);
+    if !on || !was_cols {
         cancel_dir_sizes();
         relist(h);
     }
@@ -120,6 +144,7 @@ pub(crate) fn toggle_compact() {
         if active != glist { InvalidateRect(main_list, ptr::null(), 0); }
     }
     ui::nav_dirty(); // the navigation pane rows are shorter or taller now
+    columns::restyle();
 }
 
 /// A details list's row pitch is the height of its state image list, and SysListView32 reads that height only when
@@ -163,7 +188,8 @@ pub(crate) fn set_thumb_size(h: HWND, size: i32) {
 pub(super) fn set_thumb_size_opt(h: HWND, size: i32, persist: bool) {
     ui::smooth_scroll::cancel_all();
     let keep = chosen();
-    let was_list = viewmode::list();
+    let was_list = viewmode::list() || viewmode::columns();
+    viewmode::columns_set(false);
     viewmode::list_set(false);
     VIEW_SIZE.store(size, Relaxed);
     if persist && !ui::searching() && !in_zip() { folders::remember_view(h, &cur_dir(), (true, size)); }

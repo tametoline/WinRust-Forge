@@ -249,6 +249,18 @@ pub(crate) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
             };
             return sort_column(h, ST.with_borrow(|st| st.list), col, asc);
         }
+        20..=23 | 30 | 31 if !desk() && columns::is_visible() => {
+            let (col, asc) = if id < 30 {
+                folders::pick_sort_col(SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed), id as usize - 20)
+            } else {
+                let col = SORT_COL.load(Relaxed);
+                let asc = id == 30;
+                folders::set_col_asc(col, asc);
+                (col, asc)
+            };
+            columns::sort_active_column(h, col, asc);
+            return;
+        }
         20..=23 => {
             let (col, asc) = folders::pick_sort_col(SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed), id as usize - 20);
             SORT_COL.store(col, Relaxed);

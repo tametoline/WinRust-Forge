@@ -185,7 +185,9 @@ pub(crate) unsafe fn paint_chrome(hwnd: HWND) {
         l.tabs.clone()
     };
 
-    let split_capsule_visible = split.is_some_and(|sp| live_drag.is_none_or(|d| !sp.contains(d.from)));
+    let split_capsule_visible = split.is_some_and(|sp| {
+        live_drag.is_none_or(|d| !sp.contains(d.from) || (!d.unsplit && d.merge.is_none()))
+    });
     // Draw unified outer capsule behind a joined dual-pane tab pair ("半分くっついた状態")
     if split_capsule_visible
         && let Some(sp) = split

@@ -46,7 +46,7 @@ thread_local! {
 fn current_level() -> i32 {
     let on = ST.with_borrow(|st| st.thumbs);
     let last = THUMB_SIZES.len() as i32 - 1;
-    if on && !viewmode::list() {
+    if on && !viewmode::list() && !viewmode::columns() {
         THUMB_SIZES.iter().position(|&s| ui::sc(s) >= thumb()).map_or(last, |i| i as i32)
     } else {
         -1

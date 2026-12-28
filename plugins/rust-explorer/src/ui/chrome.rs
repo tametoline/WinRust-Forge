@@ -86,7 +86,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     let pc = crate::navigate::pinned_tabs::count();
                     d.x = x;
                     d.y = y;
-                    update_tab_drag(&mut d, &l.tabs, cr.right, from_pinned, pc);
+                    update_tab_drag_with_split(&mut d, &l.tabs, cr.right, from_pinned, pc, crate::dual::split_pair());
                     // over another explorer window? then that window shows the gap and takes the tab on release (unpinned only)
                     let hit = if from_pinned || !d.outside {
                         ptr::null_mut()
@@ -116,7 +116,10 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                             hide_tip(h);
                         }
                     } else if d.merge.is_some() {
-                        let hint = t!("Отпустите для двойной панели (двойной клик — разделить)", "Release to join in dual pane (double-click to split apart)", ja: "離すとデュアルペインで結合（ダブルクリックで解除）");
+                        let hint = t!("Отпустите для двойной панели (разведите или дважды кликните — разделить)", "Release to join in dual pane (drag apart or double-click to split)", ja: "離すとデュアルペインで結合（引き離すかダブルクリックで解除）");
+                        show_drag_hint(h, x, y, hint);
+                    } else if d.unsplit {
+                        let hint = t!("Отпустите, чтобы разделить двойную панель", "Release to unsplit dual pane", ja: "離すとデュアルペインを解除");
                         show_drag_hint(h, x, y, hint);
                     } else {
                         hide_tip(h);
@@ -274,7 +277,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 let (grab_dx, tab_w) = l.tabs.get(from).map_or((0, sc(120)), |r| (x - r.left, (r.right - r.left).max(sc(44))));
                 TABDRAG.set(Some(TabDrag {
                     from, x0: x, y0: y, grab_dx, tab_w, x, y,
-                    moved: false, slot: from, merge: None,
+                    moved: false, slot: from, merge: None, unsplit: false,
                     outside: false, target: ptr::null_mut(),
                 }));
                 SetCapture(h);
@@ -359,6 +362,9 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     PostMessageW(GetParent(h), WM_UI, 32, crate::dual::encode_split(d.from, target, side));
                 } else if d.slot != d.from && d.slot < l.tabs.len() {
                     PostMessageW(GetParent(h), WM_UI, 27, (d.from | (d.slot << 16)) as isize);
+                } else if d.unsplit {
+                    // pulled one half of a dual-pane pair away from its partner: cleanly separate in place
+                    PostMessageW(GetParent(h), WM_UI, 33, d.from as isize);
                 }
             }
             return 0;

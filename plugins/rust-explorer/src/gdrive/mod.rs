@@ -516,6 +516,7 @@ pub(crate) unsafe fn drain(h: HWND) {
     let live_era = wm::LISTING.current();
     let live_gen = cur_gen();
     let mut dirty = Vec::new();
+    let mut col_dirty = false;
     let mut any_syncing = false;
     let mut processed = 0usize;
 
@@ -533,6 +534,7 @@ pub(crate) unsafe fn drain(h: HWND) {
         STATUS.with_borrow_mut(|m| { m.insert(key.clone(), f.state); });
         if f.state == GDriveState::Syncing { any_syncing = true; }
         if prev != f.state {
+            col_dirty = true;
             let row_idx = ST.with(|c| {
                 let st = c.try_borrow().ok()?;
                 if st.dir != f.dir && !ui::searching() { return None; }
@@ -573,6 +575,9 @@ pub(crate) unsafe fn drain(h: HWND) {
     let list = ST.with_borrow(|st| st.list);
     if !dirty.is_empty() {
         unsafe { listing::pictures::redraw_rows(list, &dirty); }
+    }
+    if col_dirty {
+        columns::repaint();
     }
 }
 
