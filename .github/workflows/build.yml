@@ -1,0 +1,23 @@
+name: build-forge
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Explorer, PhotoView & WinRust-Forge Installer (x64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Explorer, PhotoView, and WinRust-Forge Installer
+        run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
+      - name: Clippy and tests
+        run: powershell -ExecutionPolicy Bypass -File scripts\check.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WinRust-Forge-Setup
+          path: target/release/plugin-launcher.exe

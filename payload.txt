@@ -1,0 +1,3 @@
+# WinRust-Forge payload: Rust Explorer + PhotoView only (official auto-update disabled).
+rust-explorer.exe = target/release/rust-explorer.exe
+photoview.exe = target/release/photoview.exe
