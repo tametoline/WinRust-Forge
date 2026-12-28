@@ -210,16 +210,16 @@ pub(crate) fn drives_searched(h: HWND, f: Found) {
     }
 }
 
-/// Drops all thumbnails and invalidates in-flight ones (and icons being read); call whenever the rows are replaced.
+/// Drops thumbnails for the current pane's image lists and invalidates in-flight work; call whenever the rows are replaced.
 pub(super) fn reset_thumbs() {
+    let (himl, ghiml) = ST.with_borrow(|st| (st.himl, st.ghiml));
     listing::pictures::renumber();
     crate::desk_thumbs::reset(); // desktop pictures belong to the old listing too
-    let (himl, ghiml) = ST.with_borrow(|st| (st.himl, st.ghiml));
     unsafe {
-        ImageList_Remove(himl as _, -1);
+        if himl != 0 { ImageList_Remove(himl as _, -1); }
         if ghiml != 0 { ImageList_Remove(ghiml as _, -1); }
     }
-    listing::pictures::forget();
+    listing::pictures::forget_for(himl, ghiml);
 }
 
 #[test]

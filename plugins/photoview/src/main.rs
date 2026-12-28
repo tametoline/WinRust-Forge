@@ -9,16 +9,19 @@
 // An animated GIF plays, over and over.
 mod album;
 mod anim;
-mod buttons;
 mod cache;
+mod chrome;
 mod decode;
+mod drag;
+mod edit;
+mod encode;
 mod frame;
 mod full;
+mod info;
 mod menu;
 mod prefetch;
 mod print;
 mod render;
-mod slides;
 mod wndproc;
 use std::{
     cell::RefCell,
@@ -38,6 +41,7 @@ pub(crate) const WM_IMG: u32 = WM_APP + 1; // lparam = Box<(u32, PathBuf, Result
 pub(crate) const WM_SCALED: u32 = WM_APP + 2; // lparam = Box<(u32, cache::ScaleKey, Vec<u8>)>
 pub(crate) const TIMER_HQ: usize = 1;
 pub(crate) const TIMER_PLACE: usize = 5;
+pub(crate) const TIMER_TOAST: usize = 6;
 pub(crate) const HQ_DELAY_MS: u32 = 80;
 pub(crate) const FULL_SCALE_MAX_PIXELS: i64 = 4_000_000; // <= 16 MB caches full downscaled copy for instant panning
 pub(crate) const BG: [u8; 3] = [24, 22, 22]; // BGR of rgb(22, 22, 24), the shared graphite
@@ -57,6 +61,7 @@ pub(crate) struct App {
     pub(crate) zoom: Option<f64>, // None = fit
     pub(crate) off: (f64, f64),
     pub(crate) drag: Option<(i32, i32)>,
+    pub(crate) file_drag: Option<(i32, i32)>,
     pub(crate) font: isize,
     pub(crate) dpi: i32,
     pub(crate) small: cache::Scaled, // the picture (or visible slice) scaled by WIC, kept while it matches
@@ -67,6 +72,10 @@ pub(crate) struct App {
     pub(crate) last_title: String,
     pub(crate) nav_dir: i32, // last navigation direction (+1 forward, -1 backward) for directional preloading
     pub(crate) place_ready: bool,
+    pub(crate) info: Option<info::FileInfo>,
+    pub(crate) info_open: bool,
+    pub(crate) edit: Option<edit::EditState>,
+    pub(crate) toast: Option<String>,
 }
 thread_local! { pub(crate) static APP: RefCell<App> = RefCell::new(App::default()) }
 
@@ -128,18 +137,25 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> 
     (pic, order)
 }
 
-/// Displays a decoded (and optionally pre-scaled) picture for load `g` and schedules neighbor preloading.
-pub(crate) fn apply_loaded(hwnd: HWND, pic: prefetch::CachedPic, path: &Path, g: u32, sync_paint: bool) {
-    anim::reset();
-    render::cancel_hq(hwnd);
+/// Returns the current image canvas rectangle inside `hwnd`'s client area.
+pub(crate) fn canvas_rect(hwnd: HWND) -> RECT {
     let mut rc: RECT = unsafe { std::mem::zeroed() };
     if !hwnd.is_null() {
         unsafe { GetClientRect(hwnd, &mut rc) };
     }
-    let (cw, ch) = (rc.right, rc.bottom);
+    APP.with_borrow(|a| chrome::viewport_rect(rc.right, rc.bottom, a.dpi.max(96), a.edit.is_some(), full::on(), a.info_open))
+}
+
+/// Displays a decoded (and optionally pre-scaled) picture for load `g` and schedules neighbor preloading.
+pub(crate) fn apply_loaded(hwnd: HWND, pic: prefetch::CachedPic, path: &Path, g: u32, sync_paint: bool) {
+    anim::reset();
+    render::cancel_hq(hwnd);
+    let vp = canvas_rect(hwnd);
+    let (cw, ch) = ((vp.right - vp.left).max(0), (vp.bottom - vp.top).max(0));
     let (files, idx, dir) = APP.with_borrow_mut(|a| {
         a.img_gen = a.img_gen.wrapping_add(1); // new pixels: the scaled copy is stale even at the same size (#510)
         a.small.clear();
+        a.turns = 0;
         (a.img, a.has_alpha, a.note) = (Some(pic.img), pic.has_alpha, String::new());
         let pre_scaled = pic.fit_scaled.and_then(|(sz, px)| {
             let (key, _, is_full) = render::wanted_scale(a, cw, ch)?;
@@ -172,21 +188,25 @@ pub(crate) fn load(hwnd: HWND) {
     render::cancel_hq(hwnd);
     let (path, files, idx, dir) = APP.with_borrow_mut(|a| {
         (a.zoom, a.off) = (None, (0.0, 0.0));
+        a.drag = None;
+        a.file_drag = None;
+        a.turns = 0;
+        a.edit = None;
         a.small.clear();
         a.immediate_hq = true;
         let path = a.files.get(a.idx).cloned();
         if path.is_none() {
             a.note = "...".into();
+            a.info = None;
         }
         (path, a.files.clone(), a.idx, a.nav_dir)
     });
     let g = GEN.fetch_add(1, Relaxed) + 1; // also drops a decode still running for a picture that is gone
     if let Some(path) = path {
-        let mut rc: RECT = unsafe { std::mem::zeroed() };
-        if !hwnd.is_null() {
-            unsafe { GetClientRect(hwnd, &mut rc) };
-        }
-        let vp = (rc.right, rc.bottom);
+        let meta = info::read_info(&path);
+        APP.with_borrow_mut(|a| a.info = Some(meta));
+        let vp_rc = canvas_rect(hwnd);
+        let vp = ((vp_rc.right - vp_rc.left).max(0), (vp_rc.bottom - vp_rc.top).max(0));
         if let Some(pic) = prefetch::load_or_request(hwnd, g, path.clone(), vp) {
             apply_loaded(hwnd, pic, &path, g, true);
             return;
@@ -209,11 +229,31 @@ pub(crate) fn zoom_at(a: &mut App, p: (f64, f64), z2: f64, cw: f64, ch: f64) {
     a.zoom = Some(z2);
 }
 
-/// One step of the wheel or of a key: `k` times closer, with what is under `p` staying there.
+/// Sets an explicit zoom level `z2` centered on the viewport (used by the zoom slider and zoom preset menu).
+pub(crate) fn set_zoom_centered(hwnd: HWND, z2: f64) {
+    let vp = canvas_rect(hwnd);
+    let (cw, ch) = ((vp.right - vp.left).max(1) as f64, (vp.bottom - vp.top).max(1) as f64);
+    render::cancel_hq(hwnd);
+    APP.with_borrow_mut(|a| {
+        a.immediate_hq = false;
+        let Some(i) = a.img.as_ref() else { return };
+        let fit = (cw / i.w as f64).min(ch / i.h as f64).min(1.0);
+        let z2 = z2.clamp(fit.min(0.05), 32.0);
+        if (z2 - fit).abs() < 0.004 && a.off == (0.0, 0.0) {
+            (a.zoom, a.off) = (None, (0.0, 0.0));
+        } else {
+            zoom_at(a, (cw * 0.5, ch * 0.5), z2, cw, ch);
+        }
+    });
+    unsafe { InvalidateRect(hwnd, null(), 0) };
+    title(hwnd);
+}
+
+/// One step of the wheel or of a key: `k` times closer, with client-point `p` staying in place.
 pub(crate) fn zoom_by(hwnd: HWND, p: (f64, f64), k: f64) {
-    let mut rc: RECT = unsafe { std::mem::zeroed() };
-    unsafe { GetClientRect(hwnd, &mut rc) };
-    let (cw, ch) = (rc.right as f64, rc.bottom as f64);
+    let vp = canvas_rect(hwnd);
+    let (cw, ch) = ((vp.right - vp.left).max(1) as f64, (vp.bottom - vp.top).max(1) as f64);
+    let lp = (p.0 - vp.left as f64, p.1 - vp.top as f64);
     render::cancel_hq(hwnd);
     APP.with_borrow_mut(|a| {
         a.immediate_hq = false;
@@ -221,8 +261,8 @@ pub(crate) fn zoom_by(hwnd: HWND, p: (f64, f64), k: f64) {
             let fit = (cw / i.w as f64).min(ch / i.h as f64);
             let z2 = render::zoomed(z, k, fit);
             // keep the image point under the cursor where it is
-            let (u, v) = ((p.0 - x) / z, (p.1 - y) / z);
-            a.off = (p.0 - u * z2 - (cw - i.w as f64 * z2) / 2.0, p.1 - v * z2 - (ch - i.h as f64 * z2) / 2.0);
+            let (u, v) = ((lp.0 - x) / z, (lp.1 - y) / z);
+            a.off = (lp.0 - u * z2 - (cw - i.w as f64 * z2) / 2.0, lp.1 - v * z2 - (ch - i.h as f64 * z2) / 2.0);
             a.zoom = Some(z2);
             if k < 1.0 && z2 <= fit.min(1.0) {
                 (a.zoom, a.off) = (None, (0.0, 0.0)); // back at the fitted size: centred again, and it follows the window
@@ -265,14 +305,14 @@ pub(crate) fn kept(off: f64, size: f64, area: f64) -> f64 {
 
 /// File, place in the folder, size and the zoom it is shown at.
 pub(crate) fn title(hwnd: HWND) {
-    let mut rc: RECT = unsafe { std::mem::zeroed() };
-    unsafe { GetClientRect(hwnd, &mut rc) };
+    let vp = canvas_rect(hwnd);
+    let (vw, vh) = ((vp.right - vp.left).max(0) as f64, (vp.bottom - vp.top).max(0) as f64);
     let update = APP.with_borrow_mut(|a| {
         let t = match (a.files.get(a.idx), &a.img) {
             (Some(p), img) => {
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let size = img.as_ref().map_or(String::new(), |i| format!("  {}x{}", i.w, i.h));
-                let zoom = view(a, rc.right as f64, rc.bottom as f64).map_or(String::new(), |(z, _, _)| format!("  {} %", (z * 100.0).round()));
+                let zoom = view(a, vw, vh).map_or(String::new(), |(z, _, _)| format!("  {} %", (z * 100.0).round()));
                 format!("{name}  ({}/{}){size}{zoom}  - {}", a.idx + 1, a.files.len(), winrust_common::t!("Просмотр фото", "Photo viewer", ar: "عارض الصور", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器", uk: "Перегляд фото", pl: "Przeglądarka zdjęć"))
             }
             _ => winrust_common::t!("Просмотр фото", "Photo viewer", ar: "عارض الصور", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器", uk: "Перегляд фото", pl: "Przeglądarka zdjęć").into(),
@@ -293,15 +333,20 @@ pub(crate) fn title(hwnd: HWND) {
 fn main() {
     unsafe {
         decode::com_init_sta();
+        chrome::init_gdip();
         SetProcessDPIAware();
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustPhoto"));
         let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(wndproc::proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: null_mut(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);
         let p = winrust_common::place::centered(1280, 800);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ar: "عارض الصور", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器", uk: "Перегляд фото", pl: "Przeglądarka zdjęć")).as_ptr(), WS_OVERLAPPEDWINDOW, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
-        if hwnd.is_null() { return; }
+        if hwnd.is_null() {
+            chrome::shutdown_gdip();
+            return;
+        }
         winrust_common::icons::apply(hwnd, 1);
         frame::apply(hwnd);
+        SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
         ShowWindow(hwnd, winrust_common::window_memory::restore(hwnd, "photoview"));
         APP.with_borrow_mut(|a| a.place_ready = true);
         let (pic, order) = parse_args(std::env::args_os().skip(1));
@@ -313,6 +358,8 @@ fn main() {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+        chrome::shutdown_gdip();
+        windows::Win32::System::Ole::OleUninitialize();
     }
 }
 

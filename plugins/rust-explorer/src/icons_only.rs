@@ -76,7 +76,7 @@ pub(crate) fn apply(h: HWND) {
             ST.with_borrow_mut(|st| { st.himl = new_himl; st.ghiml = new_ghiml; });
         }
     }
-    listing::pictures::forget();
+    listing::pictures::forget_for(himl, ghiml);
     unsafe {
         for l in [main_list, glist] {
             if !l.is_null() { InvalidateRect(l, ptr::null(), 1); }
@@ -84,6 +84,7 @@ pub(crate) fn apply(h: HWND) {
         if !active.is_null() && active != main_list && active != glist {
             InvalidateRect(active, ptr::null(), 1);
         }
+        dual::reapply_icons_only();
     }
     details::refresh();
 }

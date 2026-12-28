@@ -21,19 +21,20 @@ pub(crate) fn sync_group_state() {
     }
 }
 
-/// What the grouped icon list was filled with: the list handle, headings, and each item's label and group.
-/// View geometry (native view mode, thumbnail size, DPI, compact spacing) is tracked separately so size-only
-/// zooms reuse the existing native items without `LVM_DELETEALLITEMS` + full reconstruction (#3611).
-type Filled = (isize, Vec<String>, Vec<(String, i32)>);
-type LayoutSig = (isize, u32, i32, i32, bool); // (list, native_view, thumb_px, dpi_sc100, compact)
+/// What each grouped icon list (`list as isize`) was filled with: headings, and each item's label and group.
+/// View geometry (native view mode, thumbnail size, DPI, compact spacing) is tracked separately per list so size-only
+/// zooms reuse existing native items and dual-pane `glist`s never clobber each other (#3611).
+type Filled = (Vec<String>, Vec<(String, i32)>);
+type LayoutSig = (u32, i32, i32, bool); // (native_view, thumb_px, dpi_sc100, compact)
 thread_local! {
-    static FILLED: RefCell<Option<Filled>> = const { RefCell::new(None) };
-    static LAYOUT_SIG: std::cell::Cell<Option<LayoutSig>> = const { std::cell::Cell::new(None) };
+    static FILLED: RefCell<std::collections::HashMap<isize, Filled>> = RefCell::new(std::collections::HashMap::new());
+    static LAYOUT_SIG: RefCell<std::collections::HashMap<isize, LayoutSig>> = RefCell::new(std::collections::HashMap::new());
 }
 
-/// Item `i` of the grouped icon list shows `label` now.
+/// Item `i` of the active grouped icon list shows `label` now.
 pub(crate) fn icon_group_label(i: usize, label: String) {
-    FILLED.with_borrow_mut(|f| if let Some(item) = f.as_mut().and_then(|f| f.2.get_mut(i)) { item.0 = label; });
+    let key = ST.with_borrow(|st| st.glist as isize);
+    FILLED.with_borrow_mut(|m| if let Some(item) = m.get_mut(&key).and_then(|f| f.1.get_mut(i)) { item.0 = label; });
 }
 
 /// Fills the grouped icon list, preserving its current vertical scroll origin when `keep` is true.
@@ -70,21 +71,22 @@ pub(crate) unsafe fn fill_icon_groups_at(list: HWND, keep_y: Option<i32>) {
         }).collect();
         (specs, present, st.groups.clone(), st.collapsed.clone())
     });
-    let fill = Some((list as isize, titles, specs));
-    let (.., titles, specs) = fill.as_ref().unwrap();
-    let sig: LayoutSig = (list as isize, put(list, LVM_GETVIEW, 0, 0) as u32, thumb(), ui::sc(100), compact::on());
+    let key = list as isize;
+    let fill = (titles, specs);
+    let (titles, specs) = (&fill.0, &fill.1);
+    let sig: LayoutSig = (put(list, LVM_GETVIEW, 0, 0) as u32, thumb(), ui::sc(100), compact::on());
     // taken: a fill that is cut short must not pass for a finished one
-    let old = FILLED.take();
+    let old = FILLED.with_borrow_mut(|m| m.remove(&key));
     let mut rebuilt_or_changed = false;
-    if old != fill {
-        if !old.is_some_and(|o| o.0 == list as isize && o.1 == *titles && unsafe { change_items(list, &o.2, specs, titles, &present) }) {
+    if old.as_ref() != Some(&fill) {
+        if !old.is_some_and(|o| o.0 == *titles && unsafe { change_items(list, &o.1, specs, titles, &present) }) {
             unsafe { insert_icon_groups(list, specs, titles, &present) };
         }
         rebuilt_or_changed = true;
     }
-    if rebuilt_or_changed || LAYOUT_SIG.get() != Some(sig) {
+    if rebuilt_or_changed || LAYOUT_SIG.with_borrow(|m| m.get(&key).copied()) != Some(sig) {
         unsafe { ui::fit_group_metrics(list); }
-        LAYOUT_SIG.set(Some(sig));
+        LAYOUT_SIG.with_borrow_mut(|m| { m.insert(key, sig); });
     }
     unsafe {
         let mut none: LVITEMW = std::mem::zeroed();
@@ -102,7 +104,7 @@ pub(crate) unsafe fn fill_icon_groups_at(list: HWND, keep_y: Option<i32>) {
             put(list, LVM_SETGROUPINFO, b + 1, &g as *const _ as isize);
         }
     }
-    FILLED.set(fill);
+    FILLED.with_borrow_mut(|m| { m.insert(key, fill); });
     ui::invalidate_heading_cache();
     let target_y = keep_y.unwrap_or(0);
     let mut now = POINT { x: 0, y: 0 };

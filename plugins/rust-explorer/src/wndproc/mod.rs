@@ -203,6 +203,51 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                 winrust_common::fg::force(h);
                 0
             }
+            wm::WM_TAB_FOLDER_DROP if !desk() => {
+                ui::set_tab_drop_visual(None);
+                match wm::TAB_FOLDER_DROP.take(wp) {
+                    wm::TabFolderDrop::Replace(idx, dirs) => {
+                        let mut iter = dirs.into_iter();
+                        if let Some(first) = iter.next() {
+                            let (len, active, tab) = ST.with_borrow(|st| (st.tabs.len(), st.active, st.tab));
+                            if idx < len {
+                                if idx == active {
+                                    go(h, first);
+                                } else if dual::is_visible() && dual::partner_tab() == Some(idx) {
+                                    if dual::activate_partner(h) {
+                                        go(h, first);
+                                    }
+                                } else {
+                                    ST.with_borrow_mut(|st| {
+                                        if let Some(t) = st.tabs.get_mut(idx) { t.set_dir(first.clone()); }
+                                    });
+                                    if !tab.is_null() { InvalidateRect(tab, ptr::null(), 0); }
+                                    tab_select(h, idx);
+                                }
+                                for (insert_at, extra) in (idx + 1..).zip(iter) {
+                                    tab_insert(h, insert_at, extra, false);
+                                }
+                            } else {
+                                tab_insert(h, len, first, true);
+                                for extra in iter {
+                                    let end = ST.with_borrow(|st| st.tabs.len());
+                                    tab_insert(h, end, extra, false);
+                                }
+                            }
+                        }
+                    }
+                    wm::TabFolderDrop::Insert(slot, dirs) => {
+                        let mut at = slot.min(ST.with_borrow(|st| st.tabs.len()));
+                        for (k, dir) in dirs.into_iter().enumerate() {
+                            tab_insert(h, at, dir, k == 0);
+                            at = (at + 1).min(ST.with_borrow(|st| st.tabs.len()));
+                        }
+                    }
+                }
+                if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
+                winrust_common::fg::force(h);
+                0
+            }
             WM_TAB => {
                 let s = wm::TAB.take(wp);
                 if let Some((dir, name)) = parse_tab(s.strip_suffix('\0').unwrap_or(&s)) {
@@ -236,7 +281,7 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                 .unwrap_or_else(|| DefWindowProcW(h, m, wp, lp)),
             WM_NOTIFY => on_notify(h, lp),
             WM_SETFOCUS => { SetFocus(ST.with_borrow(|st| st.list)); 0 }
-            WM_APP => { reload(h); dual::refresh_partner(h, true); 0 }
+            WM_APP => { reload_kept(h); dual::refresh_partner(h, true); 0 }
             WM_RETRY => { retry_rename(h); 0 }
             WM_RENAMED => { show_renamed(wm::RENAMED.take(wp)); 0 }
             wm::WM_ROWS => { listing::answered(h, wm::ROWS.take(wp)); 0 }

@@ -32,7 +32,7 @@ pub(crate) struct TabStrip {
 #[derive(Clone, Copy)]
 struct StripGeom { prev: RECT, next: RECT, plus: RECT, track_l: i32, tw: i32, visible: usize, overflow: bool }
 
-fn strip_geometry(cw: i32, n: usize, m: TabMetrics) -> StripGeom {
+fn strip_geometry(cw: i32, n: usize, m: TabMetrics, close_lock_w: Option<i32>) -> StripGeom {
     let empty = rc(0, 0, 0, 0);
     let (btn_t, btn_b) = (m.top + m.btn_inset_y, m.bottom - m.btn_inset_y);
     if cw <= 0 {
@@ -44,7 +44,10 @@ fn strip_geometry(cw: i32, n: usize, m: TabMetrics) -> StripGeom {
         return StripGeom { prev: empty, next: empty, plus: rc(pl, btn_t, pr, btn_b), track_l: pl, tw: 0, visible: 0, overflow: false };
     }
     // Normal geometry when all tabs and '+' fit within the right margin.
-    let tw = ((cw - m.pad * 2 - m.reserve_w) / n as i32 - m.gap).clamp(m.min_w, m.max_w);
+    let mut tw = ((cw - m.pad * 2 - m.reserve_w) / n as i32 - m.gap).clamp(m.min_w, m.max_w);
+    if let Some(lock) = close_lock_w {
+        tw = tw.min(lock.clamp(m.min_w, m.max_w));
+    }
     let px = m.pad + n as i32 * (tw + m.gap);
     if px + m.plus_w <= cw - m.pad {
         return StripGeom { prev: empty, next: empty, plus: rc(px, btn_t, px + m.plus_w, btn_b), track_l: m.pad, tw, visible: n, overflow: false };
@@ -107,7 +110,7 @@ pub(crate) fn tab_caption_for(t: RECT, close: RECT, colored: bool, pinned: bool)
     (rc(left, t.top, right, t.bottom), dot)
 }
 
-fn build_strip(cw: i32, geom: StripGeom, n: usize, active: usize, first: usize, m: TabMetrics) -> TabStrip {
+fn build_strip(cw: i32, geom: StripGeom, n: usize, active: usize, first: usize, m: TabMetrics, close_lock_w: Option<i32>) -> TabStrip {
     let empty = rc(0, 0, 0, 0);
     let (mut tabs, mut close) = (vec![empty; n], vec![empty; n]);
     let pc = crate::navigate::pinned_tabs::count().min(n);
@@ -118,11 +121,14 @@ fn build_strip(cw: i32, geom: StripGeom, n: usize, active: usize, first: usize, 
         let unpinned = n - pc;
         let sep = if unpinned > 0 { m.pin_sep } else { 0 };
         let avail_u = cw - m.pad * 2 - m.reserve_w - pc as i32 * (pin_w + m.gap) - sep;
-        let unpin_w = if unpinned > 0 {
+        let mut unpin_w = if unpinned > 0 {
             (avail_u / unpinned as i32 - m.gap).clamp(m.min_w, m.max_w)
         } else {
             0
         };
+        if unpinned > 0 && let Some(lock) = close_lock_w {
+            unpin_w = unpin_w.min(lock.clamp(m.min_w, m.max_w));
+        }
         let end_x = m.pad + pc as i32 * (pin_w + m.gap) + sep + unpinned as i32 * (unpin_w + m.gap);
         if end_x + m.plus_w <= cw - m.pad {
             for i in 0..pc {
@@ -169,23 +175,28 @@ fn build_strip(cw: i32, geom: StripGeom, n: usize, active: usize, first: usize, 
     TabStrip { tabs, close, prev: geom.prev, next: geom.next, plus, first, visible: geom.visible }
 }
 
-/// Stateful scroll offset for the tab strip. Follows the active tab when selection, width or DPI changes,
-/// while preserving manual scroll from '<', '>' and mouse wheel until the next selection/resize.
+/// Stateful scroll offset and rapid-close width lock for the tab strip. Follows the active tab when selection, width
+/// or DPI changes, preserves manual scroll, and freezes tab widths while mouse-closing consecutive tabs (like Edge/Chrome)
+/// so the next tab slides directly under a stationary pointer without shifting a gap onto it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TabScrollState {
     first: usize, last_active: usize, last_cw: i32, last_scale: i32, follow_active: bool, wheel_rest: [i32; 2],
+    close_lock_w: Option<i32>,
 }
 
 impl TabScrollState {
     pub(crate) const fn new() -> Self {
-        Self { first: 0, last_active: 0, last_cw: 0, last_scale: 0, follow_active: true, wheel_rest: [0; 2] }
+        Self { first: 0, last_active: 0, last_cw: 0, last_scale: 0, follow_active: true, wheel_rest: [0; 2], close_lock_w: None }
     }
 
     pub(crate) fn resolve(&mut self, cw: i32, n: usize, active: usize, scale_key: i32, m: TabMetrics) -> TabStrip {
+        if cw != self.last_cw || scale_key != self.last_scale {
+            self.close_lock_w = None;
+        }
         if active != self.last_active || cw != self.last_cw || scale_key != self.last_scale {
             (self.follow_active, self.last_active, self.last_cw, self.last_scale) = (true, active, cw, scale_key);
         }
-        let geom = strip_geometry(cw, n, m);
+        let geom = strip_geometry(cw, n, m, self.close_lock_w);
         let max_first = n.saturating_sub(geom.visible);
         let mut first = self.first.min(max_first);
         if !geom.overflow {
@@ -195,7 +206,17 @@ impl TabScrollState {
             else if active >= first + geom.visible { first = active + 1 - geom.visible; }
         }
         self.first = first;
-        build_strip(cw, geom, n, active, first, m)
+        build_strip(cw, geom, n, active, first, m, self.close_lock_w)
+    }
+
+    pub(crate) fn lock_close_width(&mut self, w: i32) {
+        if w > 0 {
+            self.close_lock_w = Some(self.close_lock_w.map_or(w, |cur| cur.min(w)));
+        }
+    }
+
+    pub(crate) fn unlock_close_width(&mut self) -> bool {
+        self.close_lock_w.take().is_some()
     }
 
     pub(crate) fn scroll(&mut self, delta: i32, cw: i32, n: usize, active: usize, scale_key: i32, m: TabMetrics) -> bool {
@@ -226,10 +247,12 @@ impl TabScrollState {
     }
 
     pub(crate) fn on_moved(&mut self, from: usize, to: usize) {
+        self.close_lock_w = None;
         self.last_active = crate::navigate::moved_active(self.last_active, from, to);
     }
 
     pub(crate) fn on_inserted(&mut self, at: usize, activate: bool) {
+        self.close_lock_w = None;
         if activate { self.follow_active = true; } else {
             if at <= self.first && self.first > 0 { self.first += 1; }
             if at <= self.last_active { self.last_active += 1; }
@@ -238,6 +261,14 @@ impl TabScrollState {
 }
 
 thread_local! { static TAB_SCROLL: RefCell<TabScrollState> = const { RefCell::new(TabScrollState::new()) }; }
+
+pub(crate) fn lock_tab_close_width(w: i32) {
+    TAB_SCROLL.with_borrow_mut(|s| s.lock_close_width(w));
+}
+
+pub(crate) fn unlock_tab_close_width() -> bool {
+    TAB_SCROLL.with_borrow_mut(TabScrollState::unlock_close_width)
+}
 
 pub(crate) fn layout_tabs(cw: i32, n: usize, active: usize) -> TabStrip {
     TAB_SCROLL.with_borrow_mut(|s| s.resolve(cw, n, active, sc(96), TabMetrics::current()))
@@ -793,5 +824,39 @@ mod tests {
         };
         update_tab_drag(&mut d, &tabs, 900, false, 2);
         assert_eq!((d.slot, d.merge), (2, None), "unpinned tab must stay in unpinned partition");
+    }
+
+    #[test]
+    fn rapid_close_width_lock_keeps_next_tab_under_stationary_cursor() {
+        set_dpi(96);
+        let m = TabMetrics::current();
+        let mut scroll = TabScrollState::new();
+        let cw = 900;
+
+        // With 10 tabs each tab is narrower than max_w; locking width on close keeps tab 2 in tab 1's exact rect.
+        let before = scroll.resolve(cw, 10, 1, 96, m);
+        let w10 = before.tabs[1].right - before.tabs[1].left;
+        let rect1 = before.tabs[1];
+        assert!(w10 < m.max_w);
+
+        scroll.lock_close_width(w10);
+        scroll.on_removed(1, true);
+        let after = scroll.resolve(cw, 9, 1, 96, m);
+        assert_eq!(after.tabs[1].left, rect1.left);
+        assert_eq!(after.tabs[1].right, rect1.right);
+
+        // Unlocking (e.g. pointer leaves tab strip or closes the last tab) restores full dynamic width.
+        assert!(scroll.unlock_close_width());
+        let restored = scroll.resolve(cw, 9, 1, 96, m);
+        assert!(restored.tabs[1].right - restored.tabs[1].left > w10);
+
+        // Inserting a tab or changing window width also clears the lock automatically.
+        scroll.lock_close_width(w10);
+        scroll.on_inserted(2, false);
+        let after_ins = scroll.resolve(cw, 10, 1, 96, m);
+        assert_eq!(after_ins.tabs[1].right - after_ins.tabs[1].left, w10);
+        scroll.lock_close_width(m.min_w);
+        let resized = scroll.resolve(cw + 100, 10, 1, 96, m);
+        assert!(resized.tabs[1].right - resized.tabs[1].left > m.min_w);
     }
 }

@@ -46,13 +46,15 @@ pub fn com_init() {
     }
 }
 
-/// Initializes COM as STA on the UI thread: Windows shell and common dialogs (`PrintDlgW`, `SHFileOperationW`)
-/// require STA (on Windows 11, calling `PrintDlgW` on an MTA thread crashes with `0xC0000005` inside `combase.dll`),
-/// while WIC (`CLSID_WICImagingFactory`, `ThreadingModel = Both`) works under STA too. Background decode and scaling
-/// workers continue using MTA (`com_init` / `com_guard`).
+/// Initializes OLE/COM as STA on the UI thread: OLE drag-and-drop (`SHDoDragDrop`), Windows shell, and common
+/// dialogs (`PrintDlgW`, `SHFileOperationW`) require OLE STA (calling `PrintDlgW` on an MTA thread crashes on
+/// Windows 11), while WIC (`CLSID_WICImagingFactory`, `ThreadingModel = Both`) works under STA too. Background
+/// decode and scaling workers continue using MTA (`com_init` / `com_guard`).
 pub fn com_init_sta() {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if windows::Win32::System::Ole::OleInitialize(None).is_err() {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
     }
 }
 

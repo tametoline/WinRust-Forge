@@ -10,13 +10,13 @@ fn flag() -> &'static AtomicBool {
     STATE.get_or_init(|| AtomicBool::new(load_in(&marker())))
 }
 
-/// File-type badge setting (`"1"` / absent = enabled by default, `"0"` = disabled; #2867).
+/// File-type badge setting (`"1"` = enabled, `"0"` / absent = disabled by default; #2867).
 fn marker() -> PathBuf { crate::place_file().with_file_name("type-badges") }
 
 pub(crate) fn load_in(path: &Path) -> bool {
     match fs::read_to_string(path) {
-        Ok(s) => s.trim() != "0",
-        Err(_) => true,
+        Ok(s) => s.trim() == "1",
+        Err(_) => false,
     }
 }
 
@@ -195,11 +195,11 @@ mod tests {
         let dir = env::temp_dir().join(format!("rx-type-badges-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("type-badges");
-        assert!(load_in(&path), "defaults to on when missing");
-        set_in(&path, false);
-        assert!(!load_in(&path));
+        assert!(!load_in(&path), "defaults to off when missing");
         set_in(&path, true);
         assert!(load_in(&path));
+        set_in(&path, false);
+        assert!(!load_in(&path));
         let _ = fs::remove_dir_all(&dir);
     }
 

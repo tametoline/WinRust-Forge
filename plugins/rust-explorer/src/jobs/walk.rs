@@ -150,7 +150,7 @@ pub fn free_name(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
 
 /// Like `free_name`, but also skips the names already handed out to this batch (`taken`, lowercased), so pasting two
 /// sources from different folders that share a name never gives both the same destination.
-pub(super) fn free_name_beside(dir: &Path, name: &str, is_dir: bool, taken: &mut std::collections::HashSet<String>) -> PathBuf {
+pub(crate) fn free_name_beside(dir: &Path, name: &str, is_dir: bool, taken: &mut std::collections::HashSet<String>) -> PathBuf {
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !is_dir && !s.is_empty() => (s.to_string(), format!(".{e}")),
         _ => (name.to_string(), String::new()),
@@ -217,6 +217,16 @@ pub fn can_fast_copy(from: &[PathBuf], to: &Path) -> bool {
 /// `p` is the very item sitting at `dst` (same folder, maybe spelled differently: clipboard and address bar can differ).
 pub(crate) fn is_itself(p: &Path, dst: &Path) -> bool {
     fs::canonicalize(p).ok().zip(fs::canonicalize(dst).ok()).is_some_and(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+}
+
+/// True when any source item already lives at its own destination path in `to` (e.g. dropping a file onto its own folder).
+pub fn has_self_clash(from: &[PathBuf], to: &Path) -> bool {
+    from.iter().any(|p| {
+        p.file_name().is_some_and(|name| {
+            let dst = to.join(name);
+            fs::symlink_metadata(&dst).is_ok() && is_itself(p, &dst)
+        })
+    })
 }
 
 /// Some source's name is already taken in `to` by another item, or two sources share a name (case aside).

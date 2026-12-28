@@ -51,9 +51,12 @@ pub(super) fn ask(main: isize, o: &IDataObject, paths: &[PathBuf], pt: &POINTL, 
             let _ = target.DragLeave();
             return Err(err);
         }
-        // a move within a drive answers "none", like Cancel: there the files are gone from their place
-        if eff != DROPEFFECT_NONE || paths.iter().any(|p| p.symlink_metadata().is_err()) { crate::undo::record_unsupported(); }
-        let _ = PostMessageW(Some(h), crate::WM_APP, WPARAM(0), LPARAM(0));
+        // a move within a drive answers "none", like Cancel: there the files are gone from their place.
+        // Do not post a reload when nothing changed (e.g. Cancel, or right-drag menu still open asynchronously).
+        if eff != DROPEFFECT_NONE || paths.iter().any(|p| p.symlink_metadata().is_err()) {
+            crate::undo::record_unsupported();
+            let _ = PostMessageW(Some(h), crate::WM_APP, WPARAM(0), LPARAM(0));
+        }
     }
     Ok(eff)
 }

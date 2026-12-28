@@ -52,10 +52,11 @@ thread_local! {
 }
 
 /// Our own copier can take `paths` into `dir` directly: no name clash other than the items themselves, and writable.
-fn direct_copy(paths: &[PathBuf], dir: &Path, cut: bool) -> bool {
+fn direct_copy(paths: &[PathBuf], dir: &Path, cut: bool, prompt_same_folder: bool) -> bool {
     // our copier leaves folder links out (no loops): one copied on its own goes to the shell, which copies what it shows
     if !cut && paths.iter().any(|p| jobs::is_folder_link(p)) { return false; }
-    !(cut && paths.iter().all(|p| jobs::same_volume(p, dir))) && jobs::can_fast_copy(paths, dir) && !jobs::clashes(paths, dir) && jobs::writable(dir)
+    let clash = jobs::clashes(paths, dir) || (prompt_same_folder && !cut && jobs::has_self_clash(paths, dir));
+    !(cut && paths.iter().all(|p| jobs::same_volume(p, dir))) && jobs::can_fast_copy(paths, dir) && !clash && jobs::writable(dir)
 }
 
 /// Starts a copy or move without blocking the UI thread: clean local copies/cross-volume moves run concurrently via
@@ -70,7 +71,8 @@ pub(crate) fn start_transfer(
     after: AfterTransfer,
     async_drop: Option<u64>,
 ) -> bool {
-    let fast = direct_copy(&paths, &dir, cut);
+    let prompt_same_folder = !matches!(after, AfterTransfer::Paste);
+    let fast = direct_copy(&paths, &dir, cut, prompt_same_folder);
     let seq = cut.then_some(clipboard);
     if fast {
         if let Some(job_id) = jobs::copy(h as isize, paths, dir, seq) {
@@ -202,8 +204,13 @@ mod tests {
         fs::create_dir_all(&to).unwrap();
         let ok = std::process::Command::new("cmd").creation_flags(0x0800_0000).args(["/c", "mklink", "/J"]).arg(&link).arg(&real).output().unwrap().status.success();
         assert!(ok, "mklink /J");
-        assert!(direct_copy(std::slice::from_ref(&real), &to, false));
-        assert!(!direct_copy(&[real, link.clone()], &to, false));
+        assert!(direct_copy(std::slice::from_ref(&real), &to, false, false));
+        assert!(direct_copy(std::slice::from_ref(&real), &to, false, true));
+        assert!(!direct_copy(&[real.clone(), link.clone()], &to, false, false));
+        let pic = real.join("pic.png");
+        fs::write(&pic, b"img").unwrap();
+        assert!(direct_copy(std::slice::from_ref(&pic), &real, false, false), "same-folder Ctrl+V paste keeps instant duplicate");
+        assert!(!direct_copy(std::slice::from_ref(&pic), &real, false, true), "same-folder drop prompts Replace / Keep both / Skip");
         let _ = fs::remove_dir(&link);
         let _ = fs::remove_dir_all(&d);
     }

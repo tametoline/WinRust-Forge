@@ -125,6 +125,9 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     return 0;
                 }
             }
+            if y >= sc(40) && unlock_tab_close_width() {
+                InvalidateRect(h, ptr::null(), 0);
+            }
             let l = layout_now();
             let k = match hit(&l, x, y) { NONE => crumb_at(x, y).map_or(NONE, |i| CRUMB + i as i32), k => k };
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
@@ -138,6 +141,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_MOUSELEAVE => {
             hide_tip(h);
             HOT.set(NONE);
+            let _ = unlock_tab_close_width();
             InvalidateRect(h, ptr::null(), 0);
         }
         WM_LBUTTONDBLCLK => {
@@ -154,54 +158,118 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     PostMessageW(GetParent(h), WM_UI, 33, idx as isize);
                     return 0;
                 }
+            } else if (CLOSE..CRUMB).contains(&k) {
+                // Rapid double-clicking '×' closes the next tab that slid under the pointer instead of dropping every 2nd click.
+                let idx = (k - CLOSE) as usize;
+                if !crate::navigate::pinned_tabs::is_pinned(idx) {
+                    if idx + 1 < l.tabs.len() {
+                        if let Some(t) = l.tabs.get(idx) { lock_tab_close_width(t.right - t.left); }
+                    } else {
+                        let _ = unlock_tab_close_width();
+                    }
+                    SendMessageW(GetParent(h), WM_UI, 2, idx as isize);
+                    let next_l = layout_now();
+                    HOT.set(hit(&next_l, x, y));
+                    InvalidateRect(h, ptr::null(), 0);
+                }
+                return 0;
+            } else if k == PLUS {
+                let _ = unlock_tab_close_width();
+                PostMessageW(GetParent(h), WM_UI, 3, 0);
+                return 0;
+            } else if k == TABS_PREV || k == TABS_NEXT {
+                let (n, active) = ST.with(|c| c.try_borrow().map_or((1, 0), |s| (s.tabs.len(), s.active)));
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(h, &mut cr);
+                let tabs_cw = tab_strip_width(cr.right, caption_buttons_on());
+                if scroll_tabs(if k == TABS_PREV { -1 } else { 1 }, tabs_cw, n, active) {
+                    InvalidateRect(h, ptr::null(), 0);
+                }
+                return 0;
             }
             return 0;
         }
-        WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
+            let is_middle = matches!(m, WM_MBUTTONDOWN | WM_MBUTTONDBLCLK);
             hide_tip(h);
             let l = layout_now();
             let k = hit(&l, x, y);
             if k == NONE {
                 if let Some(i) = crumb_at(x, y) {
-                    if m == WM_MBUTTONDOWN { // as on a folder in the list
+                    if is_middle { // as on a folder in the list
                         if let Some(p) = crumb_path(i) { crate::tab_open(p); }
                         return 0;
                     }
                     PRESS.set((CRUMB + i as i32, now()));
                     PostMessageW(GetParent(h), WM_UI, 21, i as isize); // a path part: go there
-                } else if inside(&l.pill, x, y) {
+                } else if !is_middle && inside(&l.pill, x, y) {
                     if searching() { crate::edits::search_focus(); } else { crate::edits::address_focus(); }
                 }
                 InvalidateRect(h, ptr::null(), 0);
                 return 0;
             }
-            if matches!(k, CAP_MIN | CAP_MAX | CAP_CLOSE) {
-                if m == WM_LBUTTONDOWN {
-                    CAP_DOWN.set(k);
-                    HOT.set(k);
-                    PRESS.set((k, now()));
-                    SetCapture(h);
+            if is_middle {
+                // Middle-click (and rapid middle double-clicks under CS_DBLCLKS) closes tabs immediately without
+                // accidentally triggering '+', toolbar buttons, or shifting a gap under a stationary cursor.
+                let idx = if (TAB..CLOSE).contains(&k) {
+                    Some((k - TAB) as usize)
+                } else if (CLOSE..CRUMB).contains(&k) {
+                    Some((k - CLOSE) as usize)
+                } else {
+                    None
+                };
+                if let Some(idx) = idx && !crate::navigate::pinned_tabs::is_pinned(idx) {
+                    if idx + 1 < l.tabs.len() {
+                        if let Some(t) = l.tabs.get(idx) { lock_tab_close_width(t.right - t.left); }
+                    } else {
+                        let _ = unlock_tab_close_width();
+                    }
+                    SendMessageW(GetParent(h), WM_UI, 2, idx as isize);
+                    let next_l = layout_now();
+                    HOT.set(hit(&next_l, x, y));
                     InvalidateRect(h, ptr::null(), 0);
                 }
                 return 0;
             }
+            if matches!(k, CAP_MIN | CAP_MAX | CAP_CLOSE) {
+                CAP_DOWN.set(k);
+                HOT.set(k);
+                PRESS.set((k, now()));
+                SetCapture(h);
+                InvalidateRect(h, ptr::null(), 0);
+                return 0;
+            }
             if k == TABS_PREV || k == TABS_NEXT {
-                if m == WM_LBUTTONDOWN {
-                    let (n, active) = ST.with(|c| c.try_borrow().map_or((1, 0), |s| (s.tabs.len(), s.active)));
-                    let mut cr: RECT = std::mem::zeroed();
-                    GetClientRect(h, &mut cr);
-                    let tabs_cw = tab_strip_width(cr.right, caption_buttons_on());
-                    if scroll_tabs(if k == TABS_PREV { -1 } else { 1 }, tabs_cw, n, active) {
-                        PRESS.set((k, now()));
-                        InvalidateRect(h, ptr::null(), 0);
-                    }
+                let (n, active) = ST.with(|c| c.try_borrow().map_or((1, 0), |s| (s.tabs.len(), s.active)));
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(h, &mut cr);
+                let tabs_cw = tab_strip_width(cr.right, caption_buttons_on());
+                if scroll_tabs(if k == TABS_PREV { -1 } else { 1 }, tabs_cw, n, active) {
+                    PRESS.set((k, now()));
+                    InvalidateRect(h, ptr::null(), 0);
                 }
                 return 0;
             }
+            if (CLOSE..CRUMB).contains(&k) {
+                let idx = (k - CLOSE) as usize;
+                if !crate::navigate::pinned_tabs::is_pinned(idx) {
+                    if idx + 1 < l.tabs.len() {
+                        if let Some(t) = l.tabs.get(idx) { lock_tab_close_width(t.right - t.left); }
+                    } else {
+                        let _ = unlock_tab_close_width();
+                    }
+                    SendMessageW(GetParent(h), WM_UI, 2, idx as isize);
+                    let next_l = layout_now();
+                    HOT.set(hit(&next_l, x, y));
+                    InvalidateRect(h, ptr::null(), 0);
+                }
+                return 0;
+            }
+            let _ = unlock_tab_close_width();
             PRESS.set((k, now()));
             InvalidateRect(h, ptr::null(), 0);
             // a tab pressed can be dragged along the bar, pulled out into a window of its own, or dropped on another explorer
-            if m == WM_LBUTTONDOWN && (TAB..CLOSE).contains(&k) {
+            if (TAB..CLOSE).contains(&k) {
                 let from = (k - TAB) as usize;
                 let (grab_dx, tab_w) = l.tabs.get(from).map_or((0, sc(120)), |r| (x - r.left, (r.right - r.left).max(sc(44))));
                 TABDRAG.set(Some(TabDrag {
@@ -215,17 +283,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             if k == 0 { return 0; } // dismissed the overflow menu
             let (act, idx) = match k {
                 k if (CMD..CMD_END).contains(&k) => (k as usize - CMD as usize + 10, 0), NEW => (24, 0), SORT => (31, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), MORE => (23, 0), SCOPE => (25, 0), SIDE => (26, 0), PLUS => (3, 0),
-                k if (CLOSE..CRUMB).contains(&k) => (2, (k - CLOSE) as isize),
-                k if (TAB..CLOSE).contains(&k) => {
-                    let idx = (k - TAB) as usize;
-                    if m == WM_MBUTTONDOWN {
-                        // Protect pinned tabs from accidental middle-click close (matching Edge/Chrome)
-                        if crate::navigate::pinned_tabs::is_pinned(idx) { return 0; }
-                        (2, idx as isize)
-                    } else {
-                        (1, idx as isize)
-                    }
-                }
+                k if (TAB..CLOSE).contains(&k) => (1, (k - TAB) as isize),
                 _ => return 0,
             };
             PostMessageW(GetParent(h), WM_UI, act, idx);

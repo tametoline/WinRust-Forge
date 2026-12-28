@@ -60,7 +60,7 @@ pub use list_proc::{row_hot};
 pub(crate) use list_proc::*;
 pub use tab_bar::{over_tab_bar, reveal_active_tab};
 pub(crate) use tab_bar::*;
-pub use layout::{clear_remote_tab_drag, new_menu_anchor, place_edit, remote_tab_drag, sort_menu_anchor, tab_at, view_menu_anchor};
+pub use layout::{TabDropZone, clear_remote_tab_drag, new_menu_anchor, place_edit, remote_tab_drag, sort_menu_anchor, tab_at, tab_strip_drop_hit, view_menu_anchor};
 pub(crate) use layout::*;
 pub use paint::{gdiplus_start};
 pub(crate) use paint::*;
@@ -221,12 +221,23 @@ thread_local! {
     pub(crate) static SORT_W: Cell<i32> = const { Cell::new(0) }; // width of the Sort button at this DPI and font
     pub(crate) static TABDRAG: Cell<Option<TabDrag>> = const { Cell::new(None) }; // a tab pressed on the bar: dragging reorders it, dragging out opens a window
     pub(crate) static REMOTE_HOVER: Cell<Option<usize>> = const { Cell::new(None) }; // slot shown while a tab dragged from another explorer window is over this one
-    pub(crate) static TAB_DROP_HOT: Cell<Option<usize>> = const { Cell::new(None) }; // tab currently highlighted as an OLE file-drop target
+    pub(crate) static TAB_DROP_HOT: Cell<Option<usize>> = const { Cell::new(None) }; // tab currently highlighted as an OLE drop target
+    pub(crate) static TAB_DROP_SLOT: Cell<Option<usize>> = const { Cell::new(None) }; // gap slot shown while dragging folder(s) between tabs
+    pub(crate) static TAB_DROP_PLUS: Cell<bool> = const { Cell::new(false) }; // '+' button highlighted while dragging folder(s) onto '+' or empty tab strip
 }
 
-/// Highlights tab `i` while files are being dragged over the tab bar (`None` clears the highlight).
-pub fn set_tab_drop_hot(i: Option<usize>) {
-    if TAB_DROP_HOT.replace(i) != i {
+/// Updates the visual drop indicator on the tab bar (`Tab`, `Gap`, `NewTab`, or `None`) and repaints only on change.
+pub fn set_tab_drop_visual(zone: Option<TabDropZone>) {
+    let (hot, slot, plus) = match zone {
+        Some(TabDropZone::Tab(i)) => (Some(i), None, false),
+        Some(TabDropZone::Gap(s)) => (None, Some(s), false),
+        Some(TabDropZone::NewTab) => (None, None, true),
+        None => (None, None, false),
+    };
+    let changed = (TAB_DROP_HOT.replace(hot) != hot)
+        | (TAB_DROP_SLOT.replace(slot) != slot)
+        | (TAB_DROP_PLUS.replace(plus) != plus);
+    if changed {
         let chrome = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.tab));
         if !chrome.is_null() {
             unsafe { InvalidateRect(chrome, ptr::null(), 0); }

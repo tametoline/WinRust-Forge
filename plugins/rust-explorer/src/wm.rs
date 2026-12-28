@@ -60,6 +60,16 @@ pub(crate) const WM_SIZE_RESULTS: u32 = WM_APP + 58; // a batch of folder sizes 
 pub(crate) const WM_GDRIVE: u32 = WM_APP + 59; // Google Drive overlay worker -> UI: ready statuses waiting in inbox
 pub(crate) const WM_QL_READY: u32 = WM_APP + 60; // Quick Look worker -> Quick Look window: decoded content ready
 pub(crate) const WM_QL_MEDIA: u32 = WM_APP + 61; // MFPlay callback -> Quick Look window: media event ready
+pub(crate) const WM_TAB_FOLDER_DROP: u32 = WM_APP + 62; // OLE drop of folder(s) onto tab strip -> open in existing or new tab(s)
+
+/// Action dispatched when one or more folders are dropped onto the tab bar.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TabFolderDrop {
+    /// Open `dirs[0]` inside existing tab `tab_idx`, and any additional folders as new tabs right after it.
+    Replace(usize, Vec<PathBuf>),
+    /// Open `dirs` as new tab(s) inserted at `slot` (clamped to `[pinned_count..=tabs.len()]`).
+    Insert(usize, Vec<PathBuf>),
+}
 
 /// Typed handle for a `WM_APP` message whose `WPARAM` carries an owned `Box<T>`.
 pub(crate) struct Msg<T> {
@@ -120,6 +130,7 @@ pub(crate) const DESTHUMB: Msg<crate::desk_thumbs::ThumbResult> = Msg::new(WM_DE
 pub(crate) const LINK_MADE: Msg<Result<PathBuf, String>> = Msg::new(WM_LINK_MADE);
 pub(crate) const SHELL_TRANSFER: Msg<crate::actions::ShellTransferDone> = Msg::new(WM_SHELL_TRANSFER);
 pub(crate) const DROP_TRANSFER: Msg<crate::actions::DropTransfer> = Msg::new(WM_DROP_TRANSFER);
+pub(crate) const TAB_FOLDER_DROP: Msg<TabFolderDrop> = Msg::new(WM_TAB_FOLDER_DROP);
 
 /// Wrapping generation counter shared between UI state and background workers.
 pub(crate) struct Epoch(AtomicU32);
@@ -329,6 +340,7 @@ mod tests {
             ("WM_GDRIVE", WM_GDRIVE),
             ("WM_QL_READY", WM_QL_READY),
             ("WM_QL_MEDIA", WM_QL_MEDIA),
+            ("WM_TAB_FOLDER_DROP", WM_TAB_FOLDER_DROP),
         ];
         let mut seen = HashSet::new();
         for &(name, id) in ids {

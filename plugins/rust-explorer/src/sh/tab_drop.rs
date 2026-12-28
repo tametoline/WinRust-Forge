@@ -1,11 +1,57 @@
-use std::{cell::RefCell, ffi::c_void, path::PathBuf};
+use std::{cell::RefCell, ffi::c_void, path::{Path, PathBuf}};
 use windows::{core::*, Win32::{Foundation::*, System::{Com::*, Ole::*, SystemServices::{MK_RBUTTON, MODIFIERKEYS_FLAGS}}, UI::{Shell::*, WindowsAndMessaging::*}}};
 use super::{fileop::{has_virtual_files, paste_data_object}, drop_util::{ask, hdrop_paths, create_shortcut}, drop::{from_bin, restore_dropped, to_do, transfer}};
+use crate::ui::TabDropZone;
+use crate::wm::TabFolderDrop;
 
 const TAB_HOVER_SWITCH_MS: u128 = 400;
+const MK_SHIFT_BIT: u32 = 0x0004;
+const MK_CONTROL_BIT: u32 = 0x0008;
+const MK_ALT_BIT: u32 = 0x0020;
 
-/// Files dropped onto a tab go into that tab's folder; held over another tab for a moment, that tab opens, so they
-/// can be dropped into its list (or a second window's) instead.
+/// Resolves a dragged path to a folder (real directory or `.lnk` shortcut pointing to a directory).
+fn folder_of(p: &Path) -> Option<PathBuf> {
+    if p.is_dir() {
+        Some(p.to_path_buf())
+    } else if crate::is_lnk(p) {
+        crate::link_target(p).filter(|t| t.is_dir())
+    } else {
+        None
+    }
+}
+
+/// Returns `Some(dirs)` when every dragged item resolves to a folder (used for opening folders in tabs).
+pub(super) fn dragged_folders(paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    if paths.is_empty() { return None; }
+    let dirs: Option<Vec<PathBuf>> = paths.iter().map(|p| folder_of(p)).collect();
+    dirs.filter(|v| !v.is_empty())
+}
+
+/// Plain left-drag of folder(s) onto an existing tab opens the folder in that tab; right-drag or Ctrl/Shift/Alt
+/// falls back to copying/moving/linking into that tab's folder.
+fn wants_folder_open_on_tab(right: bool, k: MODIFIERKEYS_FLAGS) -> bool {
+    !right && (k.0 & (MK_SHIFT_BIT | MK_CONTROL_BIT | MK_ALT_BIT)) == 0
+}
+
+fn open_tab_hover_effect(allowed: DROPEFFECT) -> DROPEFFECT {
+    if allowed.0 & DROPEFFECT_LINK.0 != 0 {
+        DROPEFFECT_LINK
+    } else if allowed.0 & DROPEFFECT_COPY.0 != 0 {
+        DROPEFFECT_COPY
+    } else {
+        DROPEFFECT(DROPEFFECT_MOVE.0 & allowed.0)
+    }
+}
+
+/// Never report `DROPEFFECT_MOVE` after opening a folder in a tab so external drag sources never delete the folder.
+fn open_tab_drop_effect(allowed: DROPEFFECT) -> DROPEFFECT {
+    if allowed.0 & DROPEFFECT_LINK.0 != 0 { DROPEFFECT_LINK } else { DROPEFFECT_NONE }
+}
+
+/// Drag target for the top tab bar:
+/// - Dragging folder(s) onto an existing tab opens the folder in that tab; onto a gap, `+`, or empty tab-strip space
+///   opens new tab(s) at that exact position.
+/// - Dragging files onto an existing tab moves/copies them into that tab's folder; hovering briefly switches to that tab.
 #[implement(IDropTarget)]
 struct TabDrop {
     main: isize,
@@ -18,52 +64,204 @@ struct TabDrop {
 
 thread_local! { static OVER: std::cell::Cell<Option<(usize, std::time::Instant)>> = const { std::cell::Cell::new(None) }; }
 
-impl TabDrop {
-    /// The tab under `pt` and its folder path (including non-folder pages like This PC / Home so hovering can switch to them).
-    fn tab_under(&self, pt: &POINTL) -> Option<(usize, PathBuf)> {
-        let mut p = windows_sys::Win32::Foundation::POINT { x: pt.x, y: pt.y };
-        let i = unsafe {
-            windows_sys::Win32::Graphics::Gdi::ScreenToClient(self.chrome as _, &mut p);
-            crate::ui::tab_at(self.chrome as _, p.x, p.y)?
-        };
-        let dir = crate::ST.with(|c| c.try_borrow().ok().and_then(|s| s.tabs.get(i).map(|t| t.dir.clone())))?;
-        Some((i, dir))
-    }
+fn tab_dir(i: usize) -> Option<PathBuf> {
+    crate::ST.with(|c| c.try_borrow().ok().and_then(|s| s.tabs.get(i).map(|t| t.dir.clone())))
+}
 
-    /// The tab under the drag and its writable filesystem folder (excluding archives, This PC, etc.).
-    fn target(&self, pt: &POINTL) -> Option<(usize, PathBuf)> {
-        let (i, dir) = self.tab_under(pt)?;
-        (!crate::no_folder(&dir) && crate::zipx::split_zip(&dir).is_none() && dir.is_dir()).then_some((i, dir))
-    }
-
-    fn over(&self, k: MODIFIERKEYS_FLAGS, pt: &POINTL, allowed: DROPEFFECT) -> DROPEFFECT {
-        let Some((i, dir)) = self.tab_under(pt) else {
-            OVER.set(None);
-            crate::ui::set_tab_drop_hot(None);
-            return DROPEFFECT_NONE;
-        };
-        crate::ui::set_tab_drop_hot(Some(i));
-        let active = crate::ST.with(|c| c.try_borrow().map_or(i, |s| s.active));
-        match OVER.get() {
-            Some((j, since)) if j == i => {
-                if i != active && since.elapsed().as_millis() >= TAB_HOVER_SWITCH_MS {
-                    // The tab opens under the pointer so files can be dropped directly into its list or subfolders.
-                    unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), crate::wm::WM_UI, WPARAM(1), LPARAM(i as isize)); }
-                    OVER.set(None);
-                }
+fn maybe_hover_switch(main: isize, i: usize) {
+    let active = crate::ST.with(|c| c.try_borrow().map_or(i, |s| s.active));
+    match OVER.get() {
+        Some((j, since)) if j == i => {
+            if i != active && since.elapsed().as_millis() >= TAB_HOVER_SWITCH_MS {
+                // The tab opens under the pointer so items can also be dragged down into its file list.
+                unsafe { let _ = PostMessageW(Some(HWND(main as *mut c_void)), crate::wm::WM_UI, WPARAM(1), LPARAM(i as isize)); }
+                OVER.set(None);
             }
-            _ => OVER.set(Some((i, std::time::Instant::now()))),
         }
-        if crate::no_folder(&dir) || crate::zipx::split_zip(&dir).is_some() || !dir.is_dir() {
-            return DROPEFFECT_NONE;
-        }
-        if self.virtual_files.get() {
-            return DROPEFFECT(DROPEFFECT_COPY.0 & allowed.0);
-        }
-        let link = DROPEFFECT(crate::drop_effect::shortcut(k.0, allowed.0));
-        if link != DROPEFFECT_NONE { link } else { transfer(k, allowed, &self.dragged.borrow(), &dir) }
+        _ => OVER.set(Some((i, std::time::Instant::now()))),
     }
+}
 
+pub(super) fn tab_strip_leave() {
+    OVER.set(None);
+    crate::ui::set_tab_drop_visual(None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tab_strip_over(
+    main: isize,
+    chrome: isize,
+    dragged: &[PathBuf],
+    right: bool,
+    virtual_files: bool,
+    k: MODIFIERKEYS_FLAGS,
+    pt: &POINTL,
+    allowed: DROPEFFECT,
+) -> DROPEFFECT {
+    let folders = (!virtual_files).then(|| dragged_folders(dragged)).flatten();
+    if folders.is_some() {
+        let Some(zone) = (unsafe { crate::ui::tab_strip_drop_hit(chrome as _, pt.x, pt.y) }) else {
+            tab_strip_leave();
+            return DROPEFFECT_NONE;
+        };
+        match zone {
+            TabDropZone::Gap(_) | TabDropZone::NewTab => {
+                OVER.set(None);
+                crate::ui::set_tab_drop_visual(Some(zone));
+                return open_tab_hover_effect(allowed);
+            }
+            TabDropZone::Tab(i) => {
+                crate::ui::set_tab_drop_visual(Some(TabDropZone::Tab(i)));
+                maybe_hover_switch(main, i);
+                if wants_folder_open_on_tab(right, k) {
+                    return open_tab_hover_effect(allowed);
+                }
+                let Some(dir) = tab_dir(i) else { return DROPEFFECT_NONE; };
+                if crate::no_folder(&dir) || crate::zipx::split_zip(&dir).is_some() || !dir.is_dir() {
+                    return DROPEFFECT_NONE;
+                }
+                let link = DROPEFFECT(crate::drop_effect::shortcut(k.0, allowed.0));
+                return if link != DROPEFFECT_NONE { link } else { transfer(k, allowed, dragged, &dir) };
+            }
+        }
+    }
+    // Non-folder (files / virtual files): only existing tabs accept file drops.
+    let mut p = windows_sys::Win32::Foundation::POINT { x: pt.x, y: pt.y };
+    let i = unsafe {
+        windows_sys::Win32::Graphics::Gdi::ScreenToClient(chrome as _, &mut p);
+        crate::ui::tab_at(chrome as _, p.x, p.y)
+    };
+    let Some((i, dir)) = i.and_then(|idx| tab_dir(idx).map(|d| (idx, d))) else {
+        tab_strip_leave();
+        return DROPEFFECT_NONE;
+    };
+    crate::ui::set_tab_drop_visual(Some(TabDropZone::Tab(i)));
+    maybe_hover_switch(main, i);
+    if crate::no_folder(&dir) || crate::zipx::split_zip(&dir).is_some() || !dir.is_dir() {
+        return DROPEFFECT_NONE;
+    }
+    if virtual_files {
+        return DROPEFFECT(DROPEFFECT_COPY.0 & allowed.0);
+    }
+    let link = DROPEFFECT(crate::drop_effect::shortcut(k.0, allowed.0));
+    if link != DROPEFFECT_NONE { link } else { transfer(k, allowed, dragged, &dir) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tab_strip_drop(
+    main: isize,
+    chrome: isize,
+    o: &Ref<'_, IDataObject>,
+    dragged: &[PathBuf],
+    right: bool,
+    virtual_files: bool,
+    k: MODIFIERKEYS_FLAGS,
+    pt: &POINTL,
+    allowed: DROPEFFECT,
+    e: *mut DROPEFFECT,
+    notify: impl FnOnce(DROPEFFECT),
+) -> Result<()> {
+    tab_strip_leave();
+    unsafe { *e = DROPEFFECT_NONE };
+    let paths = if virtual_files {
+        Vec::new()
+    } else if let Ok(obj) = o.ok() {
+        hdrop_paths(obj).unwrap_or_else(|_| dragged.to_vec())
+    } else {
+        dragged.to_vec()
+    };
+    if !virtual_files && let Some(dirs) = dragged_folders(&paths) {
+        let Some(zone) = (unsafe { crate::ui::tab_strip_drop_hit(chrome as _, pt.x, pt.y) }) else {
+            notify(DROPEFFECT_NONE);
+            return Ok(());
+        };
+        match zone {
+            TabDropZone::Gap(slot) => {
+                let eff = open_tab_drop_effect(allowed);
+                unsafe { *e = eff };
+                notify(eff);
+                let _ = crate::wm::TAB_FOLDER_DROP.post(main, TabFolderDrop::Insert(slot, dirs));
+                return Ok(());
+            }
+            TabDropZone::NewTab => {
+                let eff = open_tab_drop_effect(allowed);
+                unsafe { *e = eff };
+                notify(eff);
+                let _ = crate::wm::TAB_FOLDER_DROP.post(main, TabFolderDrop::Insert(usize::MAX, dirs));
+                return Ok(());
+            }
+            TabDropZone::Tab(i) if wants_folder_open_on_tab(right, k) => {
+                let eff = open_tab_drop_effect(allowed);
+                unsafe { *e = eff };
+                notify(eff);
+                let _ = crate::wm::TAB_FOLDER_DROP.post(main, TabFolderDrop::Replace(i, dirs));
+                return Ok(());
+            }
+            TabDropZone::Tab(_) => {
+                // Modifier key or right-drag on existing tab: fall through to transfer into that tab's folder.
+            }
+        }
+    }
+    let mut p = windows_sys::Win32::Foundation::POINT { x: pt.x, y: pt.y };
+    let target = unsafe {
+        windows_sys::Win32::Graphics::Gdi::ScreenToClient(chrome as _, &mut p);
+        crate::ui::tab_at(chrome as _, p.x, p.y)
+    }
+    .and_then(tab_dir)
+    .filter(|dir| !crate::no_folder(dir) && crate::zipx::split_zip(dir).is_none() && dir.is_dir());
+    let Some(to) = target else {
+        notify(DROPEFFECT_NONE);
+        return Ok(());
+    };
+    if virtual_files {
+        let done = paste_data_object(HWND(main as *mut c_void), o.ok()?, &to)?;
+        let eff = if done { DROPEFFECT(DROPEFFECT_COPY.0 & allowed.0) } else { DROPEFFECT_NONE };
+        unsafe { *e = eff };
+        notify(eff);
+        if done { crate::undo::record_unsupported(); }
+        unsafe { let _ = PostMessageW(Some(HWND(main as *mut c_void)), crate::WM_APP, WPARAM(0), LPARAM(0)); }
+        return Ok(());
+    }
+    if from_bin(&paths) {
+        notify(DROPEFFECT_NONE);
+        return restore_dropped(main, &paths, &to);
+    }
+    if right {
+        notify(DROPEFFECT_COPY);
+        unsafe { *e = ask(main, o.ok()?, &paths, pt, allowed, &to)? };
+        return Ok(());
+    }
+    if crate::drop_effect::shortcut(k.0, allowed.0) == DROPEFFECT_LINK.0 {
+        let mut made = false;
+        for p in &paths {
+            match create_shortcut(p, &to) {
+                Ok(_) => made = true,
+                Err(e) => crate::warn(main as *mut c_void, &e),
+            }
+        }
+        if made {
+            unsafe { *e = DROPEFFECT_LINK };
+            notify(DROPEFFECT_LINK);
+            unsafe { let _ = PostMessageW(Some(HWND(main as *mut c_void)), crate::WM_APP, WPARAM(0), LPARAM(0)); }
+        } else {
+            notify(DROPEFFECT_NONE);
+        }
+        return Ok(());
+    }
+    // a folder never goes into itself
+    let eff = transfer(k, allowed, &paths, &to);
+    let copy = eff == DROPEFFECT_COPY;
+    let paths: Vec<PathBuf> = to_do(paths, &to, copy).into_iter().filter(|p| !to.starts_with(p)).collect();
+    if paths.is_empty() || eff == DROPEFFECT_NONE {
+        notify(DROPEFFECT_NONE);
+        return Ok(());
+    }
+    notify(eff);
+    unsafe { *e = super::drop_async::dispatch_drop(main, o.ok().ok(), paths, to, !copy, eff, crate::actions::AfterTransfer::Refresh) };
+    Ok(())
+}
+
+impl TabDrop {
     fn notify_drop(&self, o: &Ref<'_, IDataObject>, pt: &POINTL, eff: DROPEFFECT) {
         if let (Some(h), Ok(obj)) = (&self.helper, o.ok()) {
             let p = POINT { x: pt.x, y: pt.y };
@@ -79,7 +277,7 @@ impl IDropTarget_Impl for TabDrop_Impl {
         *self.dragged.borrow_mut() = paths;
         self.right.set(k.contains(MK_RBUTTON));
         unsafe {
-            *e = self.over(k, pt, *e);
+            *e = tab_strip_over(self.main, self.chrome, &self.dragged.borrow(), self.right.get(), self.virtual_files.get(), k, pt, *e);
             if let (Some(h), Ok(obj)) = (&self.helper, o.ok()) {
                 let p = POINT { x: pt.x, y: pt.y };
                 let _ = h.DragEnter(HWND(self.chrome as *mut c_void), obj, &p, *e);
@@ -89,7 +287,7 @@ impl IDropTarget_Impl for TabDrop_Impl {
     }
     fn DragOver(&self, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
         unsafe {
-            *e = self.over(k, pt, *e);
+            *e = tab_strip_over(self.main, self.chrome, &self.dragged.borrow(), self.right.get(), self.virtual_files.get(), k, pt, *e);
             if let Some(h) = &self.helper {
                 let p = POINT { x: pt.x, y: pt.y };
                 let _ = h.DragOver(&p, *e);
@@ -98,69 +296,27 @@ impl IDropTarget_Impl for TabDrop_Impl {
         Ok(())
     }
     fn DragLeave(&self) -> Result<()> {
-        OVER.set(None);
-        crate::ui::set_tab_drop_hot(None);
+        tab_strip_leave();
         if let Some(h) = &self.helper {
             unsafe { let _ = h.DragLeave(); }
         }
         Ok(())
     }
     fn Drop(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
-        OVER.set(None);
-        crate::ui::set_tab_drop_hot(None);
         let allowed = unsafe { *e };
-        unsafe { *e = DROPEFFECT_NONE };
-        let Some((_, to)) = self.target(pt) else {
-            self.notify_drop(&o, pt, DROPEFFECT_NONE);
-            return Ok(());
-        };
-        if self.virtual_files.get() {
-            let done = paste_data_object(HWND(self.main as *mut c_void), o.ok()?, &to)?;
-            let eff = if done { DROPEFFECT(DROPEFFECT_COPY.0 & allowed.0) } else { DROPEFFECT_NONE };
-            unsafe { *e = eff };
-            self.notify_drop(&o, pt, eff);
-            if done { crate::undo::record_unsupported(); }
-            unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), crate::WM_APP, WPARAM(0), LPARAM(0)); }
-            return Ok(());
-        }
-        let paths = hdrop_paths(o.ok()?)?;
-        if from_bin(&paths) {
-            self.notify_drop(&o, pt, DROPEFFECT_NONE);
-            return restore_dropped(self.main, &paths, &to);
-        }
-        if self.right.get() {
-            self.notify_drop(&o, pt, DROPEFFECT_COPY);
-            unsafe { *e = ask(self.main, o.ok()?, &paths, pt, allowed, &to)? };
-            return Ok(());
-        }
-        if crate::drop_effect::shortcut(k.0, allowed.0) == DROPEFFECT_LINK.0 {
-            let mut made = false;
-            for p in &paths {
-                match create_shortcut(p, &to) {
-                    Ok(_) => made = true,
-                    Err(e) => crate::warn(self.main as *mut c_void, &e),
-                }
-            }
-            if made {
-                unsafe { *e = DROPEFFECT_LINK };
-                self.notify_drop(&o, pt, DROPEFFECT_LINK);
-                unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), crate::WM_APP, WPARAM(0), LPARAM(0)); }
-            } else {
-                self.notify_drop(&o, pt, DROPEFFECT_NONE);
-            }
-            return Ok(());
-        }
-        // a folder never goes into itself
-        let eff = transfer(k, allowed, &paths, &to);
-        let copy = eff == DROPEFFECT_COPY;
-        let paths: Vec<PathBuf> = to_do(paths, &to, copy).into_iter().filter(|p| !to.starts_with(p)).collect();
-        if paths.is_empty() || eff == DROPEFFECT_NONE {
-            self.notify_drop(&o, pt, DROPEFFECT_NONE);
-            return Ok(());
-        }
-        self.notify_drop(&o, pt, eff);
-        unsafe { *e = super::drop_async::dispatch_drop(self.main, o.ok().ok(), paths, to, !copy, eff, crate::actions::AfterTransfer::Refresh) };
-        Ok(())
+        tab_strip_drop(
+            self.main,
+            self.chrome,
+            &o,
+            &self.dragged.borrow(),
+            self.right.get(),
+            self.virtual_files.get(),
+            k,
+            pt,
+            allowed,
+            e,
+            |eff| self.notify_drop(&o, pt, eff),
+        )
     }
 }
 
@@ -406,5 +562,39 @@ mod drop_tests {
         assert!(super::super::fileop::paste_data_object(HWND::default(), &empty_data, &dir).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tab_drop_folder_classification_and_effects() {
+        use windows::Win32::System::{Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE}, SystemServices::MODIFIERKEYS_FLAGS};
+        let base = std::env::temp_dir().join(format!("rx-tabdrop-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let d1 = base.join("one");
+        let d2 = base.join("two");
+        let f1 = base.join("file.txt");
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        std::fs::write(&f1, b"x").unwrap();
+
+        assert_eq!(super::dragged_folders(&[]), None);
+        assert_eq!(super::dragged_folders(std::slice::from_ref(&d1)), Some(vec![d1.clone()]));
+        assert_eq!(super::dragged_folders(&[d1.clone(), d2.clone()]), Some(vec![d1.clone(), d2.clone()]));
+        assert_eq!(super::dragged_folders(std::slice::from_ref(&f1)), None);
+        assert_eq!(super::dragged_folders(&[d1.clone(), f1.clone()]), None);
+
+        // Plain left drag opens folder in existing tab; right drag or Ctrl/Shift/Alt transfers into tab's folder.
+        assert!(super::wants_folder_open_on_tab(false, MODIFIERKEYS_FLAGS(0)));
+        assert!(!super::wants_folder_open_on_tab(true, MODIFIERKEYS_FLAGS(0)));
+        assert!(!super::wants_folder_open_on_tab(false, MODIFIERKEYS_FLAGS(super::MK_CONTROL_BIT)));
+        assert!(!super::wants_folder_open_on_tab(false, MODIFIERKEYS_FLAGS(super::MK_SHIFT_BIT)));
+        assert!(!super::wants_folder_open_on_tab(false, MODIFIERKEYS_FLAGS(super::MK_ALT_BIT)));
+
+        // Never return DROPEFFECT_MOVE on folder-to-tab open so sources never delete the folder.
+        let all = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
+        assert_eq!(super::open_tab_drop_effect(all), DROPEFFECT_LINK);
+        assert_eq!(super::open_tab_drop_effect(DROPEFFECT_MOVE), DROPEFFECT_NONE);
+        assert_eq!(super::open_tab_drop_effect(DROPEFFECT_COPY), DROPEFFECT_NONE);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

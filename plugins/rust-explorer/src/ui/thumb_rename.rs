@@ -48,7 +48,8 @@ pub(crate) unsafe fn thumb_spacing(list: HWND) {
     let line_h = (tm.tmHeight + tm.tmExternalLeading).max(1);
     if drive_tiles::on(list) { return drive_tiles::lay_out(list, line_h); }
     let label_key = (thumb_cell_w(), line_h);
-    if LABEL_KEY.replace(label_key) != label_key {
+    let prev_key = LABEL_KEYS.with_borrow_mut(|m| m.insert(list as isize, label_key));
+    if prev_key != Some(label_key) {
         ST.with(|c| if let Ok(mut st) = c.try_borrow_mut() { st.labels.clear(); });
     }
     // the grouped icon view's pictures carry extra top padding for its date heading rows
@@ -141,7 +142,7 @@ thread_local! {
     pub(crate) static ROWHOT: Cell<isize> = const { Cell::new(-1) }; // list row under the pointer
     pub(crate) static HDRHOT: Cell<isize> = const { Cell::new(-1) }; // date heading under the pointer in the grouped icon view
     pub(crate) static HDR_H: Cell<i32> = const { Cell::new(0) }; // height of a system group heading band, learned from the layout
-    pub(crate) static LABEL_KEY: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // (thumb_cell_w, line_h) of cached labels
+    pub(crate) static LABEL_KEYS: RefCell<HashMap<isize, (i32, i32)>> = RefCell::new(HashMap::new()); // per-list (thumb_cell_w, line_h) of cached labels
     pub(crate) static FONTS: Cell<(isize, isize)> = const { Cell::new((0, 0)) }; // (name, details) fonts of the list rows
     pub(crate) static EDIT_ROW: Cell<isize> = const { Cell::new(-1) }; // row currently being renamed inline
     pub(crate) static EDIT_RECT: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) }; // clamped rect for the rename EDIT control

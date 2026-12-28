@@ -58,7 +58,8 @@ pub(crate) fn classify(path: &Path, is_dir: bool) -> Kind {
     };
     let e = ext.to_ascii_lowercase();
     match e.as_str() {
-        "jpg" | "jpeg" | "jfif" | "png" | "bmp" | "gif" | "webp" | "tif" | "tiff" | "heic" | "heif" | "avif" | "ico" => Kind::Image,
+        "jpg" | "jpeg" | "jfif" | "png" | "bmp" | "gif" | "webp" | "tif" | "tiff" | "heic" | "heif" | "avif" | "ico"
+        | "dng" | "raf" | "cr2" | "cr3" | "nef" | "arw" | "orf" | "rw2" => Kind::Image,
         "mp4" | "mkv" | "webm" | "mov" | "avi" | "wmv" | "m4v" | "mpg" | "mpeg" | "ts" | "m2ts" | "flv" | "3gp" => Kind::Video,
         "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wma" | "aiff" | "aif" | "alac" | "mid" | "midi" => Kind::Audio,
         "pdf" => Kind::Pdf,
@@ -259,9 +260,10 @@ unsafe fn wic_source_to_bitmap(
 /// Decodes a picture via WIC (with Shell thumbnail fallback for exotic codecs).
 pub(crate) fn decode_image(path: &Path, bg_bgr: [u8; 3]) -> Result<DecodedBitmap, String> {
     let _com = ComStaGuard::enter();
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let res = unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
-        let wide = wide_z(path);
+        let wide = crate::jobs::long_path(&abs);
         let dec = factory.CreateDecoderFromFilename(
             PCWSTR(wide.as_ptr()),
             None,
@@ -271,7 +273,7 @@ pub(crate) fn decode_image(path: &Path, bg_bgr: [u8; 3]) -> Result<DecodedBitmap
         let frame = dec.GetFrame(0).map_err(|e| e.to_string())?;
         wic_source_to_bitmap(&factory, &frame, 2560, bg_bgr, true).map_err(|e| e.to_string())
     };
-    res.or_else(|e| shell_thumbnail(path, 1024, false, bg_bgr).ok_or(e))
+    res.or_else(|e| shell_thumbnail(&abs, 1024, false, bg_bgr).ok_or(e))
 }
 
 /// Extracts a Shell thumbnail or icon as a `DecodedBitmap`.

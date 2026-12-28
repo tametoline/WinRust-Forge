@@ -11,9 +11,10 @@ pub fn start_thumbs(main: isize) {
         std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             loop {
-                let Ask { era, cgen, row, path, make, time, size } = THUMBS.next(|| crate::wm::LISTING.current());
+                let Ask { era, cgen, row, path, px, make, time, size } = THUMBS.next(|| crate::wm::LISTING.current());
                 if cgen != crate::listing::pictures::cache_gen() { continue; }
-                let t = crate::thumb();
+                let t = if px > 0 { px } else { crate::thumb() };
+                if !crate::dual::is_live_thumb_px(t) { continue; }
                 match super::later::picture(&path, t, make.then_some((main, era))) {
                     super::later::ThumbFetch::Image(bmp) => {
                         let padded = pad(bmp.0, t, 0);
@@ -27,14 +28,14 @@ pub fn start_thumbs(main: isize) {
                     super::later::ThumbFetch::Pending => {}
                     super::later::ThumbFetch::NoThumb => {
                         if !make {
-                            THUMBS.push(Ask { era, cgen, row, path, make: true, time, size }, || crate::wm::LISTING.current());
+                            THUMBS.push(Ask { era, cgen, row, path, px: t, make: true, time, size }, || crate::wm::LISTING.current());
                         } else {
                             crate::listing::pictures::enqueue_no_thumb(main, era, cgen, row, path, time, size, t);
                         }
                     }
                     super::later::ThumbFetch::Transient => {
                         if !make {
-                            THUMBS.push(Ask { era, cgen, row, path, make: true, time, size }, || crate::wm::LISTING.current());
+                            THUMBS.push(Ask { era, cgen, row, path, px: t, make: true, time, size }, || crate::wm::LISTING.current());
                         } else {
                             crate::listing::pictures::enqueue_retry(main, era, cgen, row, path, time, size);
                         }

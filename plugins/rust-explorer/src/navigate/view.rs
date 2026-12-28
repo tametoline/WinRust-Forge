@@ -36,9 +36,15 @@ pub(crate) fn apply_folder_view(size: i32, thumbs: bool) {
             THUMB_PX.store(actual_px, Relaxed);
             ST.with_borrow_mut(|st| { st.himl = new_himl; st.ghiml = new_ghiml; });
         }
+        dual::sync_live_thumb_px();
         ui::invalidate_heading_cache();
-        if thumb() == px { listing::pictures::forget(); } // the pictures went with the replaced/resized lists
+        if thumb() == px {
+            listing::pictures::forget_for(himl, ghiml);
+            let (cur_h, cur_g) = ST.with_borrow(|st| (st.himl, st.ghiml));
+            if cur_h != himl || cur_g != ghiml { listing::pictures::forget_for(cur_h, cur_g); }
+        } // the pictures went with the replaced/resized lists
     }
+    dual::sync_live_thumb_px();
     if thumbs { cancel_dir_sizes(); }
 }
 
@@ -179,15 +185,21 @@ pub(super) fn set_thumb_size_opt(h: HWND, size: i32, persist: bool) {
             THUMB_PX.store(actual_px, Relaxed);
             ST.with_borrow_mut(|st| { st.himl = new_himl; st.ghiml = new_ghiml; });
         }
+        dual::sync_live_thumb_px();
         ui::invalidate_heading_cache();
         viewmode::size_set(size);
-        if thumb() == px { listing::pictures::forget(); } // the pictures went with the replaced/resized lists
+        if thumb() == px {
+            listing::pictures::forget_for(himl, ghiml);
+            let (cur_h, cur_g) = ST.with_borrow(|st| (st.himl, st.ghiml));
+            if cur_h != himl || cur_g != ghiml { listing::pictures::forget_for(cur_h, cur_g); }
+        } // the pictures went with the replaced/resized lists
         if on { relist(h); relisted = true; } // the pictures again, at the new size, spaced anew
     }
     if !on || (was_list && !relisted) {
         viewmode::size_set(size);
         ST.with_borrow_mut(|st| st.thumbs = true);
         THUMBS.store(true, Relaxed);
+        dual::sync_live_thumb_px();
         cancel_dir_sizes();
         relist(h);
     }

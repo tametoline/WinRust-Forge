@@ -35,3 +35,26 @@ pub(crate) fn label(dir: &Path) -> String {
     if is_network(dir) { return ui::network_label().into(); }
     dir.file_name().map_or_else(|| dir.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
 }
+
+/// Title for the top-level Explorer window (shown on the Windows taskbar button):
+/// folder name only, matching the active tab caption instead of the full address.
+pub(crate) fn window_title(dir: &Path) -> String {
+    label(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_title_shows_folder_name_only() {
+        assert_eq!(window_title(Path::new(r"C:\Users\example\Pictures")), "Pictures");
+        assert_eq!(window_title(Path::new(r"D:\Projects\Sample")), "Sample");
+        assert_eq!(window_title(Path::new(r"C:\Users\example\Pictures\")), "Pictures");
+        assert_eq!(window_title(Path::new(r"C:\")), r"C:\");
+        assert_eq!(window_title(Path::new(r"\\server\share\sub")), "sub");
+        assert_eq!(window_title(Path::new(THIS_PC)), pc_label());
+        assert_eq!(window_title(Path::new(HOME)), home_label());
+        assert_eq!(window_title(Path::new(NETWORK)), ui::network_label());
+    }
+}

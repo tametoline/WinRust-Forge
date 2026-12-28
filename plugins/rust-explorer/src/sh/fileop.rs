@@ -176,6 +176,42 @@ pub(crate) fn tracked_fileop(h: *mut c_void, op: Op, from: &[PathBuf], to: &Path
     }
 }
 
+/// Copies a pre-resolved plan (`Replace`, `KeepBoth` with numbered name, or clean copy) through `IFileOperation`.
+/// Confirmed replacements pass `FOF_NOCONFIRMATION` so Windows does not ask a second time while keeping Undo (`FOF_ALLOWUNDO`).
+pub(crate) fn tracked_copy_plan(
+    h: *mut c_void,
+    items: &[crate::copy_conflicts::CopyPlanItem],
+    to: &PathBuf,
+    tracker: Option<&crate::undo::copies::Tracker>,
+) -> Outcome {
+    if items.is_empty() {
+        return Outcome::Done;
+    }
+    unsafe {
+        let run = || -> Result<IFileOperation> {
+            let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            fo.SetOwnerWindow(HWND(h))?;
+            let extra = if items.iter().any(|x| x.replace) { FOF_NOCONFIRMATION } else { FILEOPERATION_FLAGS(0) };
+            fo.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | extra)?;
+            let dest = item(to)?;
+            for entry in items {
+                let it = item(&entry.source)?;
+                if let Some(new_name) = &entry.rename_to {
+                    let wide_name: Vec<u16> = new_name.encode_utf16().chain([0]).collect();
+                    fo.CopyItem(&it, &dest, PCWSTR(wide_name.as_ptr()), None)?;
+                } else {
+                    fo.CopyItem(&it, &dest, PCWSTR::null(), None)?;
+                }
+            }
+            Ok(fo)
+        };
+        match run() {
+            Ok(fo) => super::copy_sink::run(fo, to, tracker),
+            Err(e) => failed(e),
+        }
+    }
+}
+
 /// Moves one item to an exact destination path through the shell. Using the destination's name directly avoids
 /// a staging move under the source's current name, which may already exist in the destination folder.
 pub fn move_as(h: *mut c_void, from: &Path, to: &Path) -> Outcome {

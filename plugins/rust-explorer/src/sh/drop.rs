@@ -3,7 +3,7 @@ use windows::{core::*, Win32::{Foundation::*, System::{Com::*, Ole::*, SystemSer
 use super::{fileop::{has_virtual_files, paste_data_object}, drop_util::{DropAt, handle_right_drop, hdrop_paths, takes_files, open_with_files, create_shortcut}};
 
 #[implement(IDropTarget)]
-struct DropT { main: isize, own: isize, dragged: std::cell::RefCell<Vec<PathBuf>>, pin: std::cell::Cell<bool>, pin_ok: std::cell::Cell<bool>, lit: std::cell::Cell<isize>, lit_list: std::cell::Cell<isize>, right: std::cell::Cell<bool>, helper: Option<IDropTargetHelper>, virtual_files: std::cell::Cell<bool>, data: std::cell::RefCell<Option<IDataObject>>, orig_desc: std::cell::RefCell<Option<Vec<u8>>>, desc_set: std::cell::Cell<bool> }
+struct DropT { main: isize, own: isize, dragged: std::cell::RefCell<Vec<PathBuf>>, pin: std::cell::Cell<bool>, pin_ok: std::cell::Cell<bool>, in_tab_strip: std::cell::Cell<bool>, lit: std::cell::Cell<isize>, lit_list: std::cell::Cell<isize>, right: std::cell::Cell<bool>, helper: Option<IDropTargetHelper>, virtual_files: std::cell::Cell<bool>, data: std::cell::RefCell<Option<IDataObject>>, orig_desc: std::cell::RefCell<Option<Vec<u8>>>, desc_set: std::cell::Cell<bool> }
 
 pub(super) fn transfer(keys: MODIFIERKEYS_FLAGS, allowed: DROPEFFECT, paths: &[PathBuf], to: &std::path::Path) -> DROPEFFECT {
     DROPEFFECT(crate::drop_effect::choose(keys.0, allowed.0, paths, to))
@@ -107,6 +107,29 @@ impl DropT {
     }
 
     unsafe fn offer(&self, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) {
+        if self.own == self.main && !crate::desk() {
+            let chrome = crate::ST.with(|c| c.try_borrow().map_or(std::ptr::null_mut(), |s| s.tab));
+            if !chrome.is_null() && unsafe { crate::ui::tab_strip_drop_hit(chrome, pt.x, pt.y).is_some() } {
+                self.light(-1, std::ptr::null_mut());
+                self.in_tab_strip.set(true);
+                unsafe {
+                    *e = super::tab_drop::tab_strip_over(
+                        self.main,
+                        chrome as isize,
+                        &self.dragged.borrow(),
+                        self.right.get(),
+                        self.virtual_files.get(),
+                        k,
+                        pt,
+                        *e,
+                    );
+                }
+                return;
+            }
+            if self.in_tab_strip.replace(false) {
+                super::tab_drop::tab_strip_leave();
+            }
+        }
         let to = self.target(pt);
         unsafe {
             *e = if self.pin.get() {
@@ -171,6 +194,9 @@ impl IDropTarget_Impl for DropT_Impl {
         Ok(())
     }
     fn DragLeave(&self) -> Result<()> {
+        if self.in_tab_strip.replace(false) {
+            super::tab_drop::tab_strip_leave();
+        }
         self.unlight();
         if crate::desk::dragging() {
             let list = crate::ST.with_borrow(|st| st.list);
@@ -182,6 +208,29 @@ impl IDropTarget_Impl for DropT_Impl {
     }
     fn Drop(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
         let allowed = unsafe { *e };
+        if self.own == self.main && !crate::desk() {
+            let chrome = crate::ST.with(|c| c.try_borrow().map_or(std::ptr::null_mut(), |s| s.tab));
+            if !chrome.is_null() && unsafe { crate::ui::tab_strip_drop_hit(chrome, pt.x, pt.y).is_some() } {
+                self.in_tab_strip.set(false);
+                self.unlight();
+                return super::tab_drop::tab_strip_drop(
+                    self.main,
+                    chrome as isize,
+                    &o,
+                    &self.dragged.borrow(),
+                    self.right.get(),
+                    self.virtual_files.get(),
+                    k,
+                    pt,
+                    allowed,
+                    e,
+                    |eff| self.notify_drop(&o, pt, eff),
+                );
+            }
+            if self.in_tab_strip.replace(false) {
+                super::tab_drop::tab_strip_leave();
+            }
+        }
         unsafe { *e = DROPEFFECT_NONE };
         let to = self.target(pt);
         let pin = self.pin.get();
@@ -309,7 +358,7 @@ pub(super) fn restore_dropped(main: isize, paths: &[PathBuf], to: &Path) -> Resu
 
 pub fn register_drop(list: *mut c_void, main: isize) -> Result<()> {
     let helper = unsafe { CoCreateInstance::<_, IDropTargetHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok() };
-    let t: IDropTarget = DropT { main, own: list as isize, dragged: Default::default(), pin: Default::default(), pin_ok: Default::default(), lit: std::cell::Cell::new(-1), lit_list: std::cell::Cell::new(0), right: Default::default(), helper, virtual_files: Default::default(), data: Default::default(), orig_desc: Default::default(), desc_set: Default::default() }.into();
+    let t: IDropTarget = DropT { main, own: list as isize, dragged: Default::default(), pin: Default::default(), pin_ok: Default::default(), in_tab_strip: Default::default(), lit: std::cell::Cell::new(-1), lit_list: std::cell::Cell::new(0), right: Default::default(), helper, virtual_files: Default::default(), data: Default::default(), orig_desc: Default::default(), desc_set: Default::default() }.into();
     unsafe { RegisterDragDrop(HWND(list), &t) }
 }
 

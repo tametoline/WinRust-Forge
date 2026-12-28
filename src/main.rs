@@ -116,11 +116,11 @@ const PLUGINS: &[Plugin] = &[
         title: Tr("Просмотр фото", "Photo viewer", "フォト ビューアー", "Visualizador de fotos", "图片查看器"),
         group: APPS,
         desc: Tr(
-            "Просмотрщик фото WinRust-Forge: быстрая предзагрузка, синхронизация сортировки с проводником, навигация по краям, автоскрытие нижней панели. Добавляется в «Открыть с помощью» (автообновление отключено).",
-            "WinRust-Forge Photo viewer: fast prefetching, synced Explorer sort order, edge navigation, auto-hiding bottom bar. Added to 'Open with' (official auto-updates disabled).",
-            "WinRust-Forge フォト ビューアー: 高速先読み、エクスプローラーの並べ替え順同期、画面端クリック送り、下部バー自動非表示対応。「プログラムから開く」に登録されます（公式の自動更新は無効）。",
-            "Visualizador de fotos WinRust-Forge: pré-carregamento rápido, ordem sincronizada com o Explorer, navegação nas bordas e barra inferior ocultável. Adicionado a 'Abrir com' (atualizações oficiais desativadas).",
-            "WinRust-Forge 图片查看器：快速预加载、同步资源管理器排序、边缘点击切图、底部栏自动隐藏。添加到「打开方式」（已禁用官方自动更新）。"
+            "Просмотрщик фото WinRust-Forge: панели как в «Фотографиях» Windows 11, обрезка с соотношениями сторон, разметка пером, копирование при редактировании, изменение размера, перетаскивание файлов и синхронизация сортировки с проводником.",
+            "WinRust-Forge Photo viewer: Windows 11 Photos-style top/bottom bars, Crop with aspect ratios, Markup pen, Copy while editing, Resize, drag-and-drop file copy, fast prefetching, and synced Explorer sort order.",
+            "WinRust-Forge フォト ビューアー: Windows 11 純正風の上下ツールバー、クロップ（比率プリセット・回転・反転・傾き補正）、ペン／蛍光ペン／消しゴム、編集中 Ctrl+C コピー、サイズ変更、ドラッグ＆ドロップコピー、並び順同期・高速先読み対応。",
+            "Visualizador de fotos WinRust-Forge: barras superior/inferior estilo Fotos do Windows 11, corte com proporções, marcação com caneta, cópia durante a edição, redimensionamento, arrastar para copiar e pré-carregamento rápido.",
+            "WinRust-Forge 图片查看器：Windows 11 照片风格上下工具栏、裁剪与纵横比、画笔标注、编辑中一键复制、调整大小、拖放复制、快速预加载及同步资源管理器排序。"
         ),
         warn: Tr(
             "Программа добавляется в «Открыть с помощью» для jpg, png, bmp, gif, tiff, webp, heic, avif. Приложением по умолчанию её делаете вы сами в Параметрах.",

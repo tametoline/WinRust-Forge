@@ -25,8 +25,8 @@ pub(crate) fn tile(icon: i32) -> Tile {
     Tile { w: w + 2 * (PAD + GRID_CARD_X), h: h + 2 * PAD + GRID_CARD_TOP + GRID_CARD_BOTTOM, icon, beside }
 }
 
-// `(attached list HWND, empty image list)` that gives the tiles their cell size.
-thread_local! { static IMAGES: Cell<(isize, isize)> = const { Cell::new((0, 0)) }; }
+// Per-list empty image lists that give This PC tiles their cell size (keyed by `list as isize` so dual-pane never clobbers the other pane).
+thread_local! { static IMAGES: RefCell<HashMap<isize, isize>> = RefCell::new(HashMap::new()); }
 
 /// `list` shows This PC as tiles now.
 pub(crate) fn on(list: HWND) -> bool {
@@ -40,26 +40,32 @@ pub(crate) unsafe fn lay_out(list: HWND, line_h: i32) {
     let new = ImageList_Create(cw, (ch - line_h).max(1), ILC_COLOR32, 1, 1) as isize;
     if new == 0 { return; }
     put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, new);
-    let (old_list, old_il) = IMAGES.replace((list as isize, new));
+    let old_il = IMAGES.with_borrow_mut(|m| m.insert(list as isize, new)).unwrap_or(0);
     if old_il != 0 {
-        if old_list != 0 && old_list != list as isize && put(old_list as HWND, LVM_GETIMAGELIST, LVSIL_NORMAL as usize, 0) == old_il {
-            let restore = ST.with_borrow(|s| if s.glist == old_list as HWND { s.ghiml } else { s.himl });
-            put(old_list as HWND, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, restore);
-        }
         ImageList_Destroy(old_il as _);
     }
     let gap = compact::cur();
     put(list, LVM_SETICONSPACING, 0, (((ch + sc(gap.grid_gap_y)) as isize) << 16) | (cw + sc(gap.grid_gap_x)) as isize);
 }
 
-/// `list` shows something else again: it gets its normal image list (`ghiml` or `himl`) back.
+/// `list` shows something else again: it gets its own normal image list (`ghiml` or `himl`) back without touching the other dual pane.
 pub(crate) unsafe fn leave(list: HWND) {
-    let (owner, il) = IMAGES.replace((0, 0));
+    if list.is_null() { return; }
+    let Some(il) = IMAGES.with_borrow_mut(|m| m.remove(&(list as isize))) else { return };
     if il == 0 { return; }
-    let target = if owner != 0 { owner as HWND } else { list };
-    if !target.is_null() && put(target, LVM_GETIMAGELIST, LVSIL_NORMAL as usize, 0) == il {
-        let restore = ST.with_borrow(|s| if s.glist == target { s.ghiml } else { s.himl });
-        put(target, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, restore);
+    if put(list, LVM_GETIMAGELIST, LVSIL_NORMAL as usize, 0) == il {
+        let restore = ST.with_borrow(|s| {
+            if s.glist == list {
+                Some(s.ghiml)
+            } else if s.main_list == list {
+                Some(s.himl)
+            } else {
+                None
+            }
+        })
+        .or_else(|| crate::dual::image_list_for_hwnd(list))
+        .unwrap_or(0);
+        put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, restore);
     }
     ImageList_Destroy(il as _);
 }

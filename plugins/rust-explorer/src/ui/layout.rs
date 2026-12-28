@@ -148,12 +148,84 @@ pub(crate) fn layout_with_caption(cw: i32, n: usize, caption: bool) -> Layout {
 
 pub(crate) fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
 
+/// Drop zone hit inside the top tab strip when dragging folder(s) onto the chrome bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabDropZone {
+    /// Drop onto the body of existing tab `idx` (opens the dragged folder in that tab).
+    Tab(usize),
+    /// Drop into the gap at `slot` between tabs (inserts a new tab at `slot`).
+    Gap(usize),
+    /// Drop onto the `+` button or empty tab-strip space (opens a new tab at the end).
+    NewTab,
+}
+
+/// Pure hit-tester for folder-to-tab-bar drag & drop inside chrome client coordinates `(x, y)`.
+/// - Over `+` or empty space to the right of the last tab (left of window caption buttons) -> `NewTab`.
+/// - Near the seam between two tabs (or inside the physical gap between them) -> `Gap(slot)` (clamped `>= pinned_n`).
+/// - Over the main body of an existing tab -> `Tab(idx)`.
+pub(crate) fn tab_strip_drop_zone(l: &Layout, cw: i32, x: i32, y: i32, pinned_n: usize) -> Option<TabDropZone> {
+    let strip_right = if l.cap_min.right > l.cap_min.left { l.cap_min.left } else { cw };
+    if y < 0 || y >= sc(40) || x < 0 || x >= strip_right {
+        return None;
+    }
+    if l.plus.right > l.plus.left && inside(&l.plus, x, y) {
+        return Some(TabDropZone::NewTab);
+    }
+    let vis: Vec<(usize, RECT)> = l.tabs.iter().enumerate().filter(|(_, r)| r.right > r.left).map(|(i, &r)| (i, r)).collect();
+    if vis.is_empty() {
+        return Some(TabDropZone::NewTab);
+    }
+    for (pos, &(idx, t)) in vis.iter().enumerate() {
+        let w = t.right - t.left;
+        let edge = sc(8).min(w / 5);
+        if x >= t.left && x < t.right {
+            if x < t.left + edge {
+                if idx == 0 {
+                    return Some(if pinned_n == 0 { TabDropZone::Gap(0) } else { TabDropZone::Tab(0) });
+                }
+                return Some(if idx >= pinned_n { TabDropZone::Gap(idx) } else { TabDropZone::Tab(idx) });
+            }
+            if x >= t.right - edge {
+                let next_slot = idx + 1;
+                if next_slot >= l.tabs.len() {
+                    return Some(TabDropZone::NewTab);
+                }
+                return Some(if next_slot >= pinned_n { TabDropZone::Gap(next_slot) } else { TabDropZone::Tab(idx) });
+            }
+            return Some(TabDropZone::Tab(idx));
+        }
+        if let Some(&(next_idx, next_t)) = vis.get(pos + 1) && x >= t.right && x < next_t.left {
+            return Some(TabDropZone::Gap(next_idx.max(pinned_n)));
+        }
+    }
+    let (first_idx, first_t) = vis[0];
+    if x < first_t.left {
+        return (pinned_n == 0).then_some(TabDropZone::Gap(first_idx));
+    }
+    // Anywhere to the right of the last visible tab (up to caption buttons): open a new tab at the end.
+    Some(TabDropZone::NewTab)
+}
+
 /// The tab under (x, y), the chrome's client coordinates: files dragged over the tabs go there.
 pub unsafe fn tab_at(chrome: HWND, x: i32, y: i32) -> Option<usize> {
     let mut r: RECT = std::mem::zeroed();
     GetClientRect(chrome, &mut r);
     let n = ST.with(|c| c.try_borrow().map_or(1, |s| s.tabs.len()));
     layout(r.right, n).tabs.iter().position(|t| inside(t, x, y))
+}
+
+/// Classifies screen point `(sx, sy)` into a folder-drop zone on the window's top tab strip, if inside it.
+pub unsafe fn tab_strip_drop_hit(chrome: HWND, sx: i32, sy: i32) -> Option<TabDropZone> {
+    if chrome.is_null() { return None; }
+    let mut pt = POINT { x: sx, y: sy };
+    ScreenToClient(chrome, &mut pt);
+    let mut r: RECT = std::mem::zeroed();
+    GetClientRect(chrome, &mut r);
+    let (n, pinned_n) = ST.with(|c| {
+        c.try_borrow().map_or((1, 0), |s| (s.tabs.len(), crate::navigate::pinned_tabs::pinned_count(&s.tabs)))
+    });
+    let l = layout(r.right, n);
+    tab_strip_drop_zone(&l, r.right, pt.x, pt.y, pinned_n)
 }
 
 /// The other explorer window under the screen point `sp` (None: empty desktop, another app, or this same window).
@@ -287,5 +359,46 @@ pub fn place_edit(chrome: HWND) {
         };
         MoveWindow(edit, p.left + sc(40), (p.top + p.bottom - eh) / 2, (p.right - p.left - sc(40) - right_pad).max(0), eh, 1);
         if GetFocus() != edit { ShowWindow(edit, SW_HIDE); } // the path parts are painted instead until the pill is clicked
+    }
+}
+
+#[cfg(test)]
+mod drop_zone_tests {
+    use super::*;
+
+    #[test]
+    fn tab_strip_drop_zone_distinguishes_tabs_gaps_plus_empty_and_caption() {
+        set_dpi(96);
+        reset_tab_scroll();
+        let cw = 1000;
+        let l = layout(cw, 3);
+        let mid_y = (l.tabs[0].top + l.tabs[0].bottom) / 2;
+
+        // Center of each existing tab -> Replace that tab
+        for i in 0..3 {
+            let cx = (l.tabs[i].left + l.tabs[i].right) / 2;
+            assert_eq!(tab_strip_drop_zone(&l, cw, cx, mid_y, 0), Some(TabDropZone::Tab(i)), "tab {i}");
+        }
+        // Gap between tab 0 and tab 1 -> Insert at slot 1
+        let seam01 = (l.tabs[0].right + l.tabs[1].left) / 2;
+        assert_eq!(tab_strip_drop_zone(&l, cw, seam01, mid_y, 0), Some(TabDropZone::Gap(1)));
+        // Near left edge of tab 1 -> Insert at slot 1; near right edge of tab 0 -> Insert at slot 1
+        assert_eq!(tab_strip_drop_zone(&l, cw, l.tabs[1].left + 2, mid_y, 0), Some(TabDropZone::Gap(1)));
+        assert_eq!(tab_strip_drop_zone(&l, cw, l.tabs[0].right - 2, mid_y, 0), Some(TabDropZone::Gap(1)));
+        // Left of tab 0 -> Insert at slot 0 when no pinned tabs; blocked when tab 0 is pinned
+        assert_eq!(tab_strip_drop_zone(&l, cw, l.tabs[0].left - 2, mid_y, 0), Some(TabDropZone::Gap(0)));
+        assert_eq!(tab_strip_drop_zone(&l, cw, l.tabs[0].left - 2, mid_y, 1), None);
+        // Seam between pinned tab 0 and unpinned tab 1 -> Gap(1)
+        assert_eq!(tab_strip_drop_zone(&l, cw, seam01, mid_y, 1), Some(TabDropZone::Gap(1)));
+        // Near right edge of last tab, on '+', and empty space to the right -> NewTab
+        assert_eq!(tab_strip_drop_zone(&l, cw, l.tabs[2].right - 2, mid_y, 0), Some(TabDropZone::NewTab));
+        let plus_cx = (l.plus.left + l.plus.right) / 2;
+        assert_eq!(tab_strip_drop_zone(&l, cw, plus_cx, mid_y, 0), Some(TabDropZone::NewTab));
+        assert_eq!(tab_strip_drop_zone(&l, cw, l.plus.right + 40, mid_y, 0), Some(TabDropZone::NewTab));
+        // Below tab strip or over caption buttons -> None
+        assert_eq!(tab_strip_drop_zone(&l, cw, plus_cx, sc(40), 0), None);
+        if l.cap_min.right > l.cap_min.left {
+            assert_eq!(tab_strip_drop_zone(&l, cw, l.cap_min.left + 4, mid_y, 0), None);
+        }
     }
 }

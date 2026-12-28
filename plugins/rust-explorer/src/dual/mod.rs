@@ -87,6 +87,10 @@ pub(crate) struct PartnerPane {
     pub(crate) hist: Hist,
     pub(crate) sort_col: usize,
     pub(crate) sort_asc: bool,
+    pub(crate) view_size: i32,
+    pub(crate) thumb_px: i32,
+    pub(crate) small_on: bool,
+    pub(crate) list_on: bool,
     pub(crate) seen_change: Option<SystemTime>,
     pub(crate) searching: Option<String>,
     pub(crate) loaded: bool,
@@ -112,6 +116,10 @@ impl PartnerPane {
             hist: Hist::default(),
             sort_col: 0,
             sort_asc: true,
+            view_size: view_size(),
+            thumb_px: thumb(),
+            small_on: viewmode::small(),
+            list_on: viewmode::list(),
             seen_change: None,
             searching: None,
             loaded: false,
@@ -147,8 +155,91 @@ impl Default for DualState {
     }
 }
 
+/// Atomically packed `(pane_a_px: u32) | ((pane_b_px: u32) << 32)` for background workers when dual-pane is visible.
+/// Both panes' thumbnail pixel sizes stay live even across temporary `TempSwapGuard` swaps with zero race window.
+static DUAL_LIVE_PX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 thread_local! {
     static DUAL: RefCell<DualState> = RefCell::new(DualState::default());
+}
+
+/// True when `px` matches the active pane's `thumb()` or (when dual-pane is visible) either pane's live thumbnail size.
+pub(crate) fn is_live_thumb_px(px: i32) -> bool {
+    if px <= 0 {
+        return false;
+    }
+    if px == thumb() {
+        return true;
+    }
+    let pair = DUAL_LIVE_PX.load(Relaxed);
+    if pair == 0 {
+        return false;
+    }
+    let a = (pair & 0xFFFF_FFFF) as i32;
+    let b = (pair >> 32) as i32;
+    (a > 0 && px == a) || (b > 0 && px == b)
+}
+
+/// Publishes both panes' thumbnail pixel sizes atomically for background icon/thumbnail workers.
+pub(crate) fn sync_live_thumb_px() {
+    if !is_visible() {
+        DUAL_LIVE_PX.store(0, Relaxed);
+        return;
+    }
+    let a = ST.with(|c| c.try_borrow().ok().map_or(0, |st| {
+        if st.thumbs && !viewmode::compact_icon() { thumb().max(0) as u32 } else { 0 }
+    }));
+    let b = DUAL.with(|c| c.try_borrow().ok().and_then(|d| d.partner.as_ref().map(|p| {
+        if p.thumbs && !p.small_on && !p.list_on { p.thumb_px.max(0) as u32 } else { 0 }
+    })).unwrap_or(0));
+    DUAL_LIVE_PX.store((a as u64) | ((b as u64) << 32), Relaxed);
+}
+
+/// True when dual-pane is visible and both halves currently display non-compact thumbnail/icon views.
+pub(crate) fn both_panes_show_thumbs() -> bool {
+    if !is_visible() {
+        return false;
+    }
+    let active_on = ST.with(|c| c.try_borrow().is_ok_and(|st| st.thumbs && !viewmode::compact_icon()));
+    let partner_on = DUAL.with(|c| {
+        c.try_borrow()
+            .is_ok_and(|d| d.partner.as_ref().is_some_and(|p| p.thumbs && !p.small_on && !p.list_on))
+    });
+    active_on && partner_on
+}
+
+/// Returns `(active_himl, grouped_icons, thumb_px, active_list_hwnd, thumbs_non_compact)` for the partner pane when visible.
+pub(crate) fn partner_thumb_target() -> Option<(isize, bool, i32, HWND, bool)> {
+    if !is_visible() {
+        return None;
+    }
+    DUAL.with(|c| {
+        c.try_borrow().ok().and_then(|d| {
+            let p = d.partner.as_ref()?;
+            let himl = if p.grouped_icons { p.ghiml } else { p.himl };
+            let active_thumbs = p.thumbs && !p.small_on && !p.list_on;
+            Some((himl, p.grouped_icons, p.thumb_px, p.list, active_thumbs))
+        })
+    })
+}
+
+/// Returns the partner's normal `HIMAGELIST` (`himl` or `ghiml`) matching `target` list HWND, if owned by `PARTNER`.
+pub(crate) fn image_list_for_hwnd(target: HWND) -> Option<isize> {
+    if target.is_null() {
+        return None;
+    }
+    DUAL.with(|c| {
+        c.try_borrow().ok().and_then(|d| {
+            let p = d.partner.as_ref()?;
+            if p.glist == target {
+                Some(p.ghiml)
+            } else if p.main_list == target {
+                Some(p.himl)
+            } else {
+                None
+            }
+        })
+    })
 }
 
 /// Encodes `(from, target, side)` into a `WM_UI` `LPARAM` for `WM_UI` action 32.
@@ -389,6 +480,14 @@ fn swap_st_and_partner() -> bool {
             p.sort_col = old_col;
             let old_asc = SORT_ASC.swap(p.sort_asc, Relaxed);
             p.sort_asc = old_asc;
+            let old_vs = VIEW_SIZE.swap(p.view_size, Relaxed);
+            p.view_size = old_vs;
+            let old_px = THUMB_PX.swap(p.thumb_px, Relaxed);
+            p.thumb_px = old_px;
+            let old_small = viewmode::swap_small(p.small_on);
+            p.small_on = old_small;
+            let old_list = viewmode::swap_list(p.list_on);
+            p.list_on = old_list;
             let old_thumbs = THUMBS.swap(st.thumbs, Relaxed);
             let _ = old_thumbs;
             let old_seen = SEEN_CHANGE.replace(p.seen_change);
@@ -437,6 +536,94 @@ pub(crate) fn with_pane_in_st<R>(hwnd: HWND, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Temporarily swaps `PARTNER` into `ST` when dual-pane is visible and not already swapped,
+/// restoring `ST` unconditionally on drop.
+pub(crate) fn with_partner_in_st<R>(f: impl FnOnce() -> R) -> Option<R> {
+    if !is_visible() {
+        return None;
+    }
+    let already = DUAL.with(|c| c.try_borrow().is_ok_and(|d| d.temp_swapped));
+    if already {
+        return None;
+    }
+    if !swap_st_and_partner() {
+        return None;
+    }
+    DUAL.with(|c| {
+        if let Ok(mut d) = c.try_borrow_mut() {
+            d.temp_swapped = true;
+        }
+    });
+    let _guard = TempSwapGuard(true);
+    Some(f())
+}
+
+/// Runs `f` with the pane owning `himl` (`ST` or visible `PARTNER`) installed in `ST`.
+pub(crate) fn with_pane_of_himl<R>(himl: isize, f: impl FnOnce() -> R) -> Option<R> {
+    if himl == 0 {
+        return None;
+    }
+    let in_st = ST.with(|c| c.try_borrow().is_ok_and(|st| st.himl == himl || st.ghiml == himl));
+    if in_st {
+        return Some(f());
+    }
+    let in_partner = DUAL.with(|c| {
+        c.try_borrow()
+            .is_ok_and(|d| d.partner.as_ref().is_some_and(|p| p.himl == himl || p.ghiml == himl))
+    });
+    if in_partner {
+        return with_partner_in_st(f);
+    }
+    None
+}
+
+/// Resets stranded in-flight icon/thumbnail markers on `PARTNER` when `wm::LISTING` bumps,
+/// keeping all completed icons (`>= 0`) and thumbnails (`>= 0`) untouched.
+pub(crate) fn reset_partner_in_flight() {
+    let redraw_list = DUAL.with(|c| {
+        let Ok(mut d) = c.try_borrow_mut() else { return ptr::null_mut() };
+        let temp_swapped = d.temp_swapped;
+        let Some(p) = d.partner.as_mut() else { return ptr::null_mut() };
+        let mut changed = false;
+        for r in p.rows.iter_mut().chain(p.hidden.iter_mut().flatten()) {
+            if r.icon == rowicons::ICON_ASKED {
+                r.icon = -1;
+                changed = true;
+            }
+            if r.thumb == -1 {
+                r.thumb = -2;
+                changed = true;
+            }
+        }
+        if changed && !temp_swapped { p.list } else { ptr::null_mut() }
+    });
+    if !redraw_list.is_null() && is_visible() {
+        unsafe { InvalidateRect(redraw_list, ptr::null(), 0); }
+    }
+}
+
+/// Rebuilds partner image lists and repaints when the global "Always show icons, never thumbnails" toggle flips.
+pub(crate) unsafe fn reapply_icons_only() {
+    let _ = with_partner_in_st(|| {
+        let (himl, ghiml, main_list, glist, active) = ST.with_borrow(|st| (st.himl, st.ghiml, st.main_list, st.glist, st.list));
+        let px = thumb();
+        if px > 0 {
+            let new_himl = if himl != 0 { replace_normal_imagelist(main_list, himl, px, px) } else { 0 };
+            let new_ghiml = if ghiml != 0 { replace_normal_imagelist(glist, ghiml, px, px + ui::sc(GROUP_HEAD_PAD)) } else { 0 };
+            ST.with_borrow_mut(|st| { st.himl = new_himl; st.ghiml = new_ghiml; });
+        }
+        listing::pictures::forget_for(himl, ghiml);
+        let (cur_h, cur_g) = ST.with_borrow(|st| (st.himl, st.ghiml));
+        if cur_h != himl || cur_g != ghiml { listing::pictures::forget_for(cur_h, cur_g); }
+        for l in [main_list, glist] {
+            if !l.is_null() { InvalidateRect(l, ptr::null(), 1); }
+        }
+        if !active.is_null() && active != main_list && active != glist {
+            InvalidateRect(active, ptr::null(), 1);
+        }
+    });
+}
+
 /// Permanently switches active focus to the partner pane (`O(1)` swap, zero reload).
 pub(crate) unsafe fn activate_partner(h: HWND) -> bool {
     if !is_visible() {
@@ -450,6 +637,7 @@ pub(crate) unsafe fn activate_partner(h: HWND) -> bool {
     if !swap_st_and_partner() {
         return false;
     }
+    sync_live_thumb_px();
     sync_chrome_to_active(h, old_list);
     true
 }
@@ -470,7 +658,7 @@ pub(crate) unsafe fn toggle_active_pane(h: HWND) -> bool {
 unsafe fn sync_chrome_to_active(h: HWND, prev_list: HWND) {
     let (dir, list, tab, edit) = ST.with_borrow(|st| (st.dir.clone(), st.list, st.tab, st.edit));
     if !h.is_null() {
-        SetWindowTextW(h, w(&address_text(&dir)).as_ptr());
+        SetWindowTextW(h, w(&window_title(&dir)).as_ptr());
     }
     if !edit.is_null() {
         SetWindowTextW(edit, w(&address_text(&dir)).as_ptr());
@@ -633,6 +821,7 @@ unsafe fn ensure_widgets(h: HWND) -> bool {
 }
 
 unsafe fn hide_partner_widgets() {
+    DUAL_LIVE_PX.store(0, Relaxed);
     DUAL.with_borrow(|d| {
         if let Some(p) = d.partner.as_ref() {
             if !p.main_list.is_null() { ShowWindow(p.main_list, SW_HIDE); }
@@ -686,12 +875,15 @@ unsafe fn populate_partner(h: HWND, partner_tab_idx: usize) {
     }
     // Load the partner folder using the full existing pipeline (view mode, sort, columns, groups, icons).
     listing::load(h, dir);
-    // Reset any in-flight icon marks so the other pane never has stranded ICON_ASKED slots.
+    // Reset any in-flight marks on the swapped-out active pane so neither pane has stranded requests.
     DUAL.with_borrow_mut(|d| {
         if let Some(p) = d.partner.as_mut() {
             for r in p.rows.iter_mut().chain(p.hidden.iter_mut().flatten()) {
                 if r.icon == rowicons::ICON_ASKED {
                     r.icon = -1;
+                }
+                if r.thumb == -1 {
+                    r.thumb = -2;
                 }
             }
         }
@@ -702,9 +894,11 @@ unsafe fn populate_partner(h: HWND, partner_tab_idx: usize) {
             p.loaded = true;
         }
     });
+    sync_live_thumb_px();
     show_partner_widgets();
     sync_chrome_to_active(h, active_before);
     relayout_main(h);
+    invalidate_partner_list();
 }
 
 /// Joins tab `from` and tab `target` into a dual-pane split pair (`side` determines whether `from` becomes Left or Right).
@@ -1009,6 +1203,22 @@ pub(crate) unsafe fn refresh_partner(h: HWND, force: bool) {
     let n = fresh.len();
     DUAL.with_borrow_mut(|d| {
         if let Some(p) = d.partner.as_mut() && p.dir == dir {
+            // Preserve valid thumbnail slots and resolved icons across in-place partner refreshes.
+            let p_himl = if p.grouped_icons { p.ghiml } else { p.himl };
+            if p.thumbs && !p.small_on && !p.list_on && p_himl != 0 {
+                listing::pictures::carry_for(p_himl, &p.rows, &mut fresh);
+            }
+            let prev_icons: std::collections::HashMap<&str, (bool, i32)> = p
+                .rows
+                .iter()
+                .filter(|r| !r.hdr && r.icon >= 0)
+                .map(|r| (r.name.as_str(), (r.dir, r.icon)))
+                .collect();
+            for r in &mut fresh {
+                if !r.hdr && r.icon < 0 && let Some(&(was_dir, ic)) = prev_icons.get(r.name.as_str()) && was_dir == r.dir {
+                    r.icon = ic;
+                }
+            }
             p.rows = fresh;
             p.labels.clear();
             p.groups = groups;
@@ -1093,17 +1303,22 @@ pub(crate) unsafe fn restyle_partner(edit: HWND) {
 
 /// Releases partner image lists on window destroy.
 pub(crate) unsafe fn cleanup() {
-    DUAL.with_borrow_mut(|d| {
+    DUAL_LIVE_PX.store(0, Relaxed);
+    let partner = DUAL.with_borrow_mut(|d| {
         d.pair = None;
         d.split_drag = None;
-        if let Some(p) = d.partner.take() {
-            if p.himl != 0 { ImageList_Destroy(p.himl as _); }
-            if p.ghiml != 0 { ImageList_Destroy(p.ghiml as _); }
-        }
         d.splitter = ptr::null_mut();
         d.hdr_left = ptr::null_mut();
         d.hdr_right = ptr::null_mut();
+        d.partner.take()
     });
+    if let Some(p) = partner {
+        ui::drive_tiles::leave(p.main_list);
+        ui::drive_tiles::leave(p.glist);
+        listing::pictures::forget_for(p.himl, p.ghiml);
+        if p.himl != 0 { listing::pictures::destroy_imagelist(p.himl); }
+        if p.ghiml != 0 { listing::pictures::destroy_imagelist(p.ghiml); }
+    }
 }
 
 // ---------- Splitter bar & Pane header window procedures ----------
@@ -1372,5 +1587,148 @@ mod tests {
             before_tab_removed(ptr::null_mut(), 1);
             assert_eq!(split_pair(), None);
         }
+    }
+
+    #[test]
+    fn dual_pane_isolates_thumbicons_thumbnails_drive_tiles_and_view_modes() {
+        let _lock = wm::LISTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _off = icons_only::force_for_test(false);
+        let old_px = THUMB_PX.swap(96, Relaxed);
+        let old_vs = VIEW_SIZE.swap(96, Relaxed);
+        let old_small = viewmode::swap_small(false);
+        let old_list = viewmode::swap_list(true); // Active pane in List view (compact_icon() == true)
+        thumbicons::clear_cache();
+        thumbicons::forget_slots();
+        listing::pictures::clear_caches();
+        listing::pictures::clear_inbox();
+        let era = wm::LISTING.bump();
+        let cg = listing::pictures::cache_gen();
+        unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES });
+            let inst = GetModuleHandleW(ptr::null());
+            let host = CreateWindowExW(0, w("STATIC").as_ptr(), ptr::null(), WS_POPUP, 0, 0, 400, 300, ptr::null_mut(), ptr::null_mut(), inst, ptr::null());
+            let lv_a = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | LVS_ICON | LVS_OWNERDATA | LVS_SHAREIMAGELISTS, 0, 0, 180, 280, host, ptr::null_mut(), inst, ptr::null());
+            let lv_b = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | LVS_ICON | LVS_OWNERDATA | LVS_SHAREIMAGELISTS, 200, 0, 180, 280, host, ptr::null_mut(), inst, ptr::null());
+            let himl_a = listing::pictures::create_imagelist(96, 96);
+            let himl_b = listing::pictures::create_imagelist(48, 48);
+            put(lv_a, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl_a);
+            put(lv_b, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl_b);
+
+            let prev_st = ST.with_borrow_mut(|st| {
+                let old = (
+                    st.list, st.main_list, st.glist, st.grouped_icons, st.thumbs,
+                    st.himl, st.ghiml, st.dir.clone(), std::mem::take(&mut st.rows),
+                    std::mem::take(&mut st.tabs), st.active,
+                );
+                st.list = lv_a;
+                st.main_list = lv_a;
+                st.glist = ptr::null_mut();
+                st.grouped_icons = false;
+                st.thumbs = true; // List view on pane A
+                st.himl = himl_a;
+                st.ghiml = 0;
+                st.dir = PathBuf::from(r"C:\PaneA");
+                st.rows = vec![Row { display_date: None, name: "a.txt".into(), dir: false, size: 1, time: 10, icon: -1, thumb: -2, hdr: false, grp: -1 }];
+                st.tabs = vec![Tab::new(PathBuf::from(r"C:\PaneA")), Tab::new(PathBuf::from(r"C:\PaneB"))];
+                st.active = 0;
+                old
+            });
+
+            let mut partner = PartnerPane::empty(lv_b, ptr::null_mut(), himl_b, 0);
+            partner.tab_idx = 1;
+            partner.dir = PathBuf::from(r"C:\PaneB");
+            partner.thumbs = true;
+            partner.view_size = 48;
+            partner.thumb_px = 48;
+            partner.small_on = false;
+            partner.list_on = false; // Medium Icons (48px) on pane B
+            partner.loaded = true;
+            partner.rows = vec![Row { display_date: None, name: "photo.png".into(), dir: false, size: 1, time: 20, icon: -1, thumb: -1, hdr: false, grp: -1 }];
+            DUAL.with_borrow_mut(|d| {
+                d.pair = Some(SplitPair { left: 0, right: 1, ratio: 500 });
+                d.partner = Some(partner);
+            });
+            sync_live_thumb_px();
+
+            // 1. View-mode swap isolates List view (Pane A) from Medium Icons 48px (Pane B).
+            assert!(viewmode::list() && viewmode::compact_icon() && thumb() == 96);
+            assert!(is_live_thumb_px(48), "partner pane's 48px icon size must be live for workers");
+            with_pane_in_st(lv_b, || {
+                assert!(!viewmode::list() && !viewmode::compact_icon() && thumb() == 48 && view_size() == 48);
+            });
+            assert!(viewmode::list() && thumb() == 96 && view_size() == 96);
+
+            // 2. Placeholder icons installed in himl_a must NEVER collide with himl_b, and drain installs into himl_b even while Pane A is in List view.
+            let px96 = vec![0xFF11_2233u32; 96 * 96].into_boxed_slice();
+            let px48 = vec![0xFF44_88CCu32; 48 * 48].into_boxed_slice();
+            thumbicons::seed_test_cache(77, 96, px96);
+            thumbicons::seed_test_cache(77, 48, px48);
+            assert_eq!(thumbicons::thumb_icon(ptr::null_mut(), himl_a, false, 77, false, None), Some(0));
+            assert_eq!(ImageList_GetImageCount(himl_a as _), 1);
+            assert_eq!(ImageList_GetImageCount(himl_b as _), 0);
+            // Asking for sys=77 on partner himl_b with a real HWND must NOT return himl_a's slot 0; it queues a publish for himl_b.
+            let got_before_drain = with_pane_in_st(lv_b, || thumbicons::thumb_icon(host, himl_b, false, 77, false, Some(0)));
+            assert_eq!(got_before_drain, None, "partner must not inherit active pane's slot from a different HIMAGELIST");
+            thumbicons::drain(host);
+            assert_eq!(ImageList_GetImageCount(himl_b as _), 1, "drain must install placeholder directly into partner's himl_b");
+            let got_after_drain = with_pane_in_st(lv_b, || thumbicons::thumb_icon(host, himl_b, false, 77, false, Some(0)));
+            assert_eq!(got_after_drain, Some(0));
+
+            // Emptying Pane A's himl_a must NOT clear Pane B's himl_b placeholder slots.
+            ImageList_Remove(himl_a as _, -1);
+            listing::pictures::forget_for(himl_a, 0);
+            let still_cached = with_pane_in_st(lv_b, || thumbicons::thumb_icon(host, himl_b, false, 77, false, Some(0)));
+            assert_eq!(still_cached, Some(0), "forgetting Pane A's himl must leave Pane B's slots intact");
+
+            // 3. Real thumbnails delivered to pictures::drain install into Partner's himl_b and update Partner's row (not stranded at -1).
+            let dib48 = desk_icons::pixels_to_hbitmap(&vec![0xFFAA_5500u32; 48 * 48], 48) as isize;
+            listing::pictures::enqueue(host as isize, era, cg, 0, PathBuf::from(r"C:\PaneB\photo.png"), 20, 1, 48, dib48);
+            listing::pictures::drain(host);
+            let partner_thumb = DUAL.with_borrow(|d| d.partner.as_ref().unwrap().rows[0].thumb);
+            assert!(partner_thumb >= 0, "partner thumbnail must install into partner himl instead of staying stranded at -1 (got {partner_thumb})");
+            assert_eq!(ImageList_GetImageCount(himl_b as _), 2);
+
+            // 4. Leaving This PC drive tiles on Pane B must NOT destroy Pane A's tile image list.
+            ui::drive_tiles::lay_out(lv_a, 16);
+            let tiles_a = put(lv_a, LVM_GETIMAGELIST, LVSIL_NORMAL as usize, 0);
+            assert_ne!(tiles_a, himl_a);
+            ui::drive_tiles::leave(lv_b);
+            assert_eq!(put(lv_a, LVM_GETIMAGELIST, LVSIL_NORMAL as usize, 0), tiles_a, "leaving Pane B must keep Pane A's drive tiles intact");
+            ui::drive_tiles::leave(lv_a);
+            assert_eq!(put(lv_a, LVM_GETIMAGELIST, LVSIL_NORMAL as usize, 0), himl_a, "leaving Pane A restores Pane A's himl");
+
+            // Clean up test state cleanly.
+            DUAL_LIVE_PX.store(0, Relaxed);
+            DUAL.with_borrow_mut(|d| {
+                d.pair = None;
+                d.partner = None;
+            });
+            ST.with_borrow_mut(|st| {
+                st.list = prev_st.0;
+                st.main_list = prev_st.1;
+                st.glist = prev_st.2;
+                st.grouped_icons = prev_st.3;
+                st.thumbs = prev_st.4;
+                st.himl = prev_st.5;
+                st.ghiml = prev_st.6;
+                st.dir = prev_st.7;
+                st.rows = prev_st.8;
+                st.tabs = prev_st.9;
+                st.active = prev_st.10;
+            });
+            DestroyWindow(lv_b);
+            DestroyWindow(lv_a);
+            DestroyWindow(host);
+            listing::pictures::destroy_imagelist(himl_a);
+            listing::pictures::destroy_imagelist(himl_b);
+        }
+        thumbicons::clear_cache();
+        thumbicons::forget_slots();
+        listing::pictures::clear_caches();
+        listing::pictures::clear_inbox();
+        THUMB_PX.store(old_px, Relaxed);
+        VIEW_SIZE.store(old_vs, Relaxed);
+        let _ = viewmode::swap_small(old_small);
+        let _ = viewmode::swap_list(old_list);
     }
 }

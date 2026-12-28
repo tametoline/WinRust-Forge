@@ -9,18 +9,20 @@ use super::*;
 pub(super) use keys::{allow_close_tab_globally, allow_fullscreen_key, handle_list_key};
 pub(super) use notify::{keyboard_menu, on_notify, under_selected};
 
-thread_local! { static LOOKING: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; } // a WM_LOOK is on its way: the row drawn last
+thread_local! { static LOOKING: std::cell::Cell<Option<(isize, usize)>> = const { std::cell::Cell::new(None) }; } // a WM_LOOK is on its way: (list hwnd, row drawn last)
 
 thread_local! { static TYPED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) }; } // the last letter of a name typed in the list
 
 /// A row drawn without its picture: the rows on screen are looked up once this drawing is over.
 pub(crate) fn look_soon(list: HWND, row: usize) {
-    if LOOKING.replace(Some(row)).is_none() && unsafe { PostMessageW(GetParent(list), WM_LOOK, 0, 0) } == 0 { LOOKING.set(None); }
+    if LOOKING.replace(Some((list as isize, row))).is_none() && unsafe { PostMessageW(GetParent(list), WM_LOOK, 0, 0) } == 0 { LOOKING.set(None); }
 }
 
 /// WM_LOOK: prioritizes on-screen thumbnails and their neighbours; checks group visibility in O(groups) (#3040).
 pub(crate) unsafe fn look(h: HWND) {
-    if let Some(row) = LOOKING.take() { look_at_row(h, row); }
+    if let Some((list_raw, row)) = LOOKING.take() {
+        dual::with_pane_in_st(list_raw as HWND, || look_at_row(h, row));
+    }
 }
 
 pub(crate) unsafe fn look_at_row(h: HWND, row: usize) {
@@ -31,7 +33,8 @@ pub(crate) unsafe fn look_at_row(h: HWND, row: usize) {
     let first = (0..row).rev().take_while(|&i| on_screen(i)).last().unwrap_or(row);
     let last = (row + 1..n).take_while(|&i| on_screen(i)).last().unwrap_or(row);
     // A keyboard fold updates the native groups before sync_group_state copies them into State.
-    let apart = grouped && listing::has_visible_group_outside(list, n, group_count, first, last);
+    // When both dual-pane halves display thumbnails simultaneously, allow requests from both panes' viewports.
+    let apart = dual::both_panes_show_thumbs() || (grouped && listing::has_visible_group_outside(list, n, group_count, first, last));
     thumbq::THUMBS.look_at(first, last, apart);
     ST.with_borrow_mut(|st| if st.thumbs && !viewmode::compact_icon() {
         let State { dir, rows, .. } = st;
@@ -42,14 +45,14 @@ pub(crate) unsafe fn look_at_row(h: HWND, row: usize) {
 /// Has the picture of row `i` made, unless it was asked for already or answered by cross-navigation caches (#3040).
 fn ask_picture(h: HWND, dir: &Path, r: &mut Row, i: usize) {
     if icons_only::on() || r.thumb != -2 || r.hdr { return; }
-    let (era, cgen) = (wm::LISTING.current(), listing::pictures::cache_gen());
+    let (era, cgen, px) = (wm::LISTING.current(), listing::pictures::cache_gen(), thumb());
     let path = crate::exact::row_path(dir, &r.name);
     match listing::pictures::check_caches(h, era, i, &path, r.time, r.size) {
         listing::pictures::CacheOutcome::WarmQueued => { r.thumb = -1; }
         listing::pictures::CacheOutcome::NegativeHit => { r.thumb = listing::pictures::NO_THUMB; }
         listing::pictures::CacheOutcome::Miss => {
             r.thumb = -1;
-            thumbq::THUMBS.push(thumbq::Ask { era, cgen, row: i, path, make: false, time: r.time, size: r.size }, || wm::LISTING.current());
+            thumbq::THUMBS.push(thumbq::Ask { era, cgen, row: i, path, px, make: false, time: r.time, size: r.size }, || wm::LISTING.current());
         }
     }
 }

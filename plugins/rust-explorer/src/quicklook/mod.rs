@@ -7,13 +7,14 @@ mod media;
 mod render;
 
 use crate::*;
-use media::{MediaEvent, MediaSession, format_time};
+use media::{AudioFade, FADE_ATTACK_MS, FADE_RELEASE_MS, FADE_SEEK_TIMEOUT_MS, MediaEvent, MediaEventKind, MediaSession, PlayerHandle, attack_gain, format_time, release_gain};
 use render::{AudioInfo, DecodedBitmap, InfoData, Kind, Payload, PdfPageData, TextData, classify};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::PathBuf,
     ptr,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
+    time::Instant,
 };
 use windows_sys::Win32::{
     Graphics::Gdi::*,
@@ -23,6 +24,8 @@ use windows_sys::Win32::{
 
 const QL_CLASS: &str = "RxQuickLook";
 const TIMER_MEDIA: usize = 1;
+const TIMER_FADE: usize = 2;
+const FADE_TICK_MS: u32 = 10;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 static REQ_GEN: AtomicU64 = AtomicU64::new(1);
@@ -71,6 +74,7 @@ struct QlState {
     text_scroll: i32,
     // Media UI interaction
     scrub_seek: bool,
+    scrub_pos: Option<f64>,
     scrub_vol: bool,
     volume: f32,
     muted: bool,
@@ -80,8 +84,23 @@ struct QlState {
 
 thread_local! {
     static QL: RefCell<Option<QlState>> = const { RefCell::new(None) };
-    static SAVED_SIZE: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
-    static STEPPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SAVED_SIZE: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    static STEPPING: Cell<bool> = const { Cell::new(false) };
+    static OPENING: Cell<bool> = const { Cell::new(false) };
+    static DISMISS_EPOCH: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+struct FlagGuard(&'static std::thread::LocalKey<Cell<bool>>);
+impl FlagGuard {
+    fn enter(flag: &'static std::thread::LocalKey<Cell<bool>>) -> Self {
+        flag.set(true);
+        Self(flag)
+    }
+}
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 struct LoadedMsg {
@@ -89,13 +108,14 @@ struct LoadedMsg {
     payload: Payload,
 }
 
-/// Whether the Quick Look preview window is currently open.
+/// Whether the Quick Look preview window is currently open and visible.
 pub(crate) fn is_open() -> bool {
     QL.with_borrow(|q| q.as_ref().is_some_and(|s| !s.hwnd.is_null() && unsafe { IsWindow(s.hwnd) != 0 && IsWindowVisible(s.hwnd) != 0 }))
 }
 
-/// Closes Quick Look if open and releases any active media playback.
+/// Closes Quick Look if open and releases any active media playback (outside any `QL` borrow).
 pub(crate) fn close() {
+    DISMISS_EPOCH.set(None);
     let hwnd = QL.with_borrow(|q| q.as_ref().map(|s| s.hwnd));
     if let Some(h) = hwnd {
         if !h.is_null() && unsafe { IsWindow(h) != 0 } {
@@ -204,12 +224,12 @@ fn compute_layout(rc: RECT, kind: Kind) -> BarLayout {
         let cy = bt + bh / 2;
         play_btn = RECT { left: pad, top: cy - btn / 2, right: pad + btn, bottom: cy + btn / 2 };
         let vol_w = ui::sc(72);
-        vol_bar = RECT { left: rc.right - pad - vol_w, top: cy - ui::sc(12), right: rc.right - pad, bottom: cy + ui::sc(12) };
+        vol_bar = RECT { left: rc.right - pad - vol_w, top: bt, right: rc.right - pad, bottom: rc.bottom };
         mute_btn = RECT { left: vol_bar.left - ui::sc(6) - btn, top: cy - btn / 2, right: vol_bar.left - ui::sc(6), bottom: cy + btn / 2 };
         let time_l = play_btn.right + ui::sc(56);
         let time_r = mute_btn.left - ui::sc(58);
         if time_r > time_l + ui::sc(40) {
-            seek_bar = RECT { left: time_l, top: cy - ui::sc(12), right: time_r, bottom: cy + ui::sc(12) };
+            seek_bar = RECT { left: time_l, top: bt, right: time_r, bottom: rc.bottom };
         }
     } else if kind == Kind::Pdf {
         let btn = ui::sc(34);
@@ -281,25 +301,26 @@ unsafe fn create_window(owner: HWND) -> HWND {
 
 unsafe fn show_path(owner: HWND, path: PathBuf, focus_ql: bool) {
     crate::preview::hide();
+    DISMISS_EPOCH.set(None);
     let is_dir = crate::exact::metadata(&path).is_ok_and(|m| m.is_dir());
     let kind = classify(&path, is_dir);
-    let epoch = REQ_GEN.fetch_add(1, Relaxed);
+    let epoch = REQ_GEN.fetch_add(1, Relaxed) + 1;
 
-    let (hwnd, prev_vol, prev_muted) = QL.with_borrow_mut(|slot| {
+    // Extract any previous media session before releasing the QL borrow so COM shutdown never re-enters RefCell.
+    let (old_media, hwnd, prev_vol, prev_muted) = QL.with_borrow_mut(|slot| {
         if let Some(s) = slot.as_mut() {
-            if let Some(m) = s.media.take() {
-                m.shutdown();
-            }
-            if !s.hwnd.is_null() && IsWindow(s.hwnd) != 0 {
-                (s.hwnd, s.volume, s.muted)
-            } else {
-                (ptr::null_mut(), s.volume, s.muted)
-            }
+            let old = s.media.take();
+            let h = if !s.hwnd.is_null() && IsWindow(s.hwnd) != 0 { s.hwnd } else { ptr::null_mut() };
+            (old, h, s.volume, s.muted)
         } else {
-            (ptr::null_mut(), 0.85f32, false)
+            (None, ptr::null_mut(), 0.85f32, false)
         }
     });
+    if let Some(m) = old_media {
+        m.shutdown();
+    }
 
+    let _opening = FlagGuard::enter(&OPENING);
     let hwnd = if hwnd.is_null() { create_window(owner) } else { hwnd };
     if hwnd.is_null() {
         return;
@@ -340,6 +361,7 @@ unsafe fn show_path(owner: HWND, path: PathBuf, focus_ql: bool) {
             pdf_scroll: 0,
             text_scroll: 0,
             scrub_seek: false,
+            scrub_pos: None,
             scrub_vol: false,
             volume: prev_vol,
             muted: prev_muted,
@@ -390,7 +412,7 @@ unsafe fn request_pdf_page(delta: i32) {
         if next == s.pdf_page { return None; }
         s.pdf_page = next;
         s.pdf_scroll = 0;
-        let epoch = REQ_GEN.fetch_add(1, Relaxed);
+        let epoch = REQ_GEN.fetch_add(1, Relaxed) + 1;
         s.req_gen = epoch;
         let mut cr: RECT = std::mem::zeroed();
         GetClientRect(s.hwnd, &mut cr);
@@ -408,7 +430,7 @@ unsafe fn step_explorer_selection(delta: i32) {
     if owner.is_null() || IsWindow(owner) == 0 {
         return;
     }
-    STEPPING.set(true);
+    let _step = FlagGuard::enter(&STEPPING);
     let next_path = ST.with_borrow(|st| {
         let list = st.list;
         if list.is_null() || st.rows.is_empty() { return None; }
@@ -419,7 +441,6 @@ unsafe fn step_explorer_selection(delta: i32) {
             let r = &st.rows[idx as usize];
             if !r.hdr {
                 let target = idx as usize;
-                // Update Explorer selection & focus to match!
                 let mut clear: LVITEMW = std::mem::zeroed();
                 clear.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
                 put(list, LVM_SETITEMSTATE, usize::MAX, &clear as *const _ as isize);
@@ -434,7 +455,6 @@ unsafe fn step_explorer_selection(delta: i32) {
         }
         None
     });
-    STEPPING.set(false);
     if let Some(p) = next_path {
         show_path(owner, p, true);
     }
@@ -490,7 +510,433 @@ fn fitted_rect(area: RECT, bw: u32, bh: u32, zoom: f64, pan: (f64, f64), margin:
     RECT { left: cx - w / 2, top: cy - h / 2, right: cx + (w - w / 2), bottom: cy + (h - h / 2) }
 }
 
+/// Polls MFPlay status outside any `QL` borrow and updates cached timeline state.
+unsafe fn refresh_media_status() {
+    let snap = QL.with_borrow(|slot| {
+        let s = slot.as_ref()?;
+        let m = s.media.as_ref()?;
+        if !m.ready || s.scrub_seek {
+            return None;
+        }
+        Some((m.epoch, m.handle(), m.duration_secs, m.playing, m.ended))
+    });
+    let Some((epoch, handle, dur, was_playing, was_ended)) = snap else { return };
+    let (pos, playing, ended) = handle.query_status(dur, was_playing, was_ended);
+    QL.with_borrow_mut(|slot| {
+        if let Some(s) = slot.as_mut()
+            && let Some(m) = s.media.as_mut()
+            && m.epoch == epoch
+        {
+            m.cached_pos = pos;
+            m.playing = playing;
+            m.ended = ended;
+        }
+    });
+}
+
+/// Runs play/pause toggle with smooth 150 ms release/attack and COM calls outside any `QL` borrow.
+unsafe fn do_toggle_play(hwnd: HWND) {
+    enum Action {
+        None,
+        StartFadeTimer,
+        ResumeWithAttack(PlayerHandle, bool),
+        DirectToggle(PlayerHandle, bool, bool, u64),
+    }
+    let now = Instant::now();
+    let act = QL.with_borrow_mut(|slot| {
+        let Some(m) = slot.as_mut().and_then(|s| s.media.as_mut()) else { return Action::None };
+        if !m.ready {
+            return Action::None;
+        }
+        if matches!(m.fade, AudioFade::PauseRelease { .. }) {
+            m.fade = AudioFade::Attack { from_gain: m.fade_gain, started: now };
+            return Action::StartFadeTimer;
+        }
+        if m.ended || !m.playing {
+            m.playing = true;
+            let was_ended = m.ended;
+            m.ended = false;
+            if was_ended {
+                m.cached_pos = 0.0;
+            }
+            if !m.muted && m.volume > 0.001 {
+                m.fade_gain = 0.0;
+                m.fade = AudioFade::Attack { from_gain: 0.0, started: now };
+                return Action::ResumeWithAttack(m.handle(), was_ended);
+            }
+            return Action::DirectToggle(m.handle(), false, was_ended, m.epoch);
+        }
+        if m.is_audible() {
+            m.fade = AudioFade::PauseRelease { from_gain: m.fade_gain, started: now, zero_held: false };
+            return Action::StartFadeTimer;
+        }
+        Action::DirectToggle(m.handle(), true, false, m.epoch)
+    });
+    match act {
+        Action::None => {}
+        Action::StartFadeTimer => {
+            SetTimer(hwnd, TIMER_FADE, FADE_TICK_MS, None);
+        }
+        Action::ResumeWithAttack(handle, was_ended) => {
+            handle.set_raw_volume(0.0);
+            if was_ended {
+                let _ = handle.seek_secs(0.0, 0.0);
+            }
+            handle.play();
+            SetTimer(hwnd, TIMER_FADE, FADE_TICK_MS, None);
+        }
+        Action::DirectToggle(handle, was_playing, ended, epoch) => {
+            let (playing, new_ended) = handle.toggle_play(was_playing, ended);
+            QL.with_borrow_mut(|slot| {
+                if let Some(m) = slot.as_mut().and_then(|s| s.media.as_mut())
+                    && m.epoch == epoch
+                {
+                    m.playing = playing;
+                    m.ended = new_ended;
+                    if ended {
+                        m.cached_pos = 0.0;
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Immediately sends `SetPosition` at silence (or while paused) outside any `QL` borrow.
+unsafe fn send_seek_now(hwnd: HWND, target_secs: f64, enter_wait_ready: bool) {
+    let now = Instant::now();
+    let job = QL.with_borrow_mut(|slot| {
+        let m = slot.as_mut()?.media.as_mut()?;
+        if !m.ready {
+            return None;
+        }
+        let clamped = if m.duration_secs > 0.0 { target_secs.clamp(0.0, m.duration_secs) } else { target_secs.max(0.0) };
+        m.cached_pos = clamped;
+        m.seek_in_flight = true;
+        m.last_seek_at = Some(now);
+        m.ended = false;
+        if enter_wait_ready {
+            m.fade_gain = 0.0;
+            m.fade = AudioFade::SeekWaitReady { started: now };
+        }
+        Some((m.epoch, m.handle(), clamped, m.duration_secs))
+    });
+    let Some((epoch, handle, secs, dur)) = job else { return };
+    if enter_wait_ready {
+        SetTimer(hwnd, TIMER_FADE, FADE_TICK_MS, None);
+    }
+    let sent = handle.seek_secs(secs, dur);
+    if !sent {
+        let start_attack = QL.with_borrow_mut(|slot| {
+            let Some(m) = slot.as_mut().and_then(|s| s.media.as_mut()) else { return false };
+            if m.epoch != epoch {
+                return false;
+            }
+            m.seek_in_flight = false;
+            if matches!(m.fade, AudioFade::SeekWaitReady { .. }) {
+                m.fade = AudioFade::Attack { from_gain: m.fade_gain, started: Instant::now() };
+                return true;
+            }
+            false
+        });
+        if start_attack {
+            SetTimer(hwnd, TIMER_FADE, FADE_TICK_MS, None);
+        }
+    }
+}
+
+/// Begins a click-free seek (150 ms smooth release to 0.0 -> silent `SetPosition` -> 150 ms smooth attack fade-in).
+unsafe fn do_seek_secs(hwnd: HWND, target_secs: f64) {
+    enum Plan {
+        None,
+        DirectSilent(f64, bool),
+        StartRelease,
+        UpdatePending,
+    }
+    let now = Instant::now();
+    let plan = QL.with_borrow_mut(|slot| {
+        let m = slot.as_mut()?.media.as_mut()?;
+        if !m.ready {
+            return Some(Plan::None);
+        }
+        let clamped = if m.duration_secs > 0.0 { target_secs.clamp(0.0, m.duration_secs) } else { target_secs.max(0.0) };
+        m.cached_pos = clamped;
+        if !m.is_audible() {
+            return Some(Plan::DirectSilent(clamped, false));
+        }
+        match m.fade {
+            // Already faded down to 0.0: seek immediately and wait for PositionSet before fading back in.
+            AudioFade::SeekWaitReady { .. } | AudioFade::ScrubSilent { silenced: true, .. } => {
+                Some(Plan::DirectSilent(clamped, true))
+            }
+            // Already smoothly releasing toward 0.0: keep the ongoing curve and just update the target timestamp.
+            AudioFade::SeekRelease { from_gain, started, zero_held, .. } => {
+                m.fade = AudioFade::SeekRelease { target: clamped, from_gain, started, zero_held };
+                Some(Plan::UpdatePending)
+            }
+            AudioFade::ScrubSilent { from_gain, started, silenced: false, zero_held, .. } => {
+                m.fade = AudioFade::SeekRelease { target: clamped, from_gain, started, zero_held };
+                Some(Plan::StartRelease)
+            }
+            // Currently audible (Idle / Attack / PauseRelease): smoothly release from current gain.
+            _ => {
+                m.fade = AudioFade::SeekRelease { target: clamped, from_gain: m.fade_gain, started: now, zero_held: false };
+                Some(Plan::StartRelease)
+            }
+        }
+    });
+    match plan.unwrap_or(Plan::None) {
+        Plan::None | Plan::UpdatePending => {}
+        Plan::DirectSilent(secs, wait_attack) => send_seek_now(hwnd, secs, wait_attack),
+        Plan::StartRelease => {
+            SetTimer(hwnd, TIMER_FADE, FADE_TICK_MS, None);
+        }
+    }
+}
+
+fn seek_target_from_x(cr: RECT, x: i32) -> Option<f64> {
+    QL.with_borrow(|slot| {
+        let s = slot.as_ref()?;
+        let m = s.media.as_ref()?;
+        if !m.ready || m.duration_secs <= 0.0 {
+            return None;
+        }
+        let l = compute_layout(cr, s.kind);
+        let w = (l.seek_bar.right - l.seek_bar.left).max(1);
+        let frac = ((x - l.seek_bar.left) as f64 / w as f64).clamp(0.0, 1.0);
+        Some(m.duration_secs * frac)
+    })
+}
+
+/// Starts interactive scrub-bar dragging: glides audio smoothly down to 0.0 so sliding never clicks or crackles.
+unsafe fn begin_scrub_at_x(hwnd: HWND, cr: RECT, x: i32) {
+    let Some(target) = seek_target_from_x(cr, x) else { return };
+    enum Start { None, DirectPaused(f64), Duck }
+    let now = Instant::now();
+    let start = QL.with_borrow_mut(|slot| {
+        let Some(s) = slot.as_mut() else { return Start::None };
+        let Some(m) = s.media.as_mut() else { return Start::None };
+        s.scrub_pos = Some(target);
+        m.cached_pos = target;
+        if !m.is_audible() {
+            return Start::DirectPaused(target);
+        }
+        let already_silent = matches!(m.fade, AudioFade::SeekWaitReady { .. } | AudioFade::ScrubSilent { silenced: true, .. });
+        if already_silent {
+            m.fade_gain = 0.0;
+            m.fade = AudioFade::ScrubSilent { target, from_gain: 0.0, started: now, silenced: true, zero_held: true };
+            return Start::None;
+        }
+        m.fade = AudioFade::ScrubSilent { target, from_gain: m.fade_gain, started: now, silenced: false, zero_held: false };
+        Start::Duck
+    });
+    match start {
+        Start::None => {}
+        Start::DirectPaused(t) => send_seek_now(hwnd, t, false),
+        Start::Duck => {
+            SetTimer(hwnd, TIMER_FADE, FADE_TICK_MS, None);
+        }
+    }
+}
+
+/// Updates scrub thumb position during drag; audio glides cleanly to silence and video previews throttled frames.
+unsafe fn update_scrub_at_x(hwnd: HWND, cr: RECT, x: i32) {
+    let Some(target) = seek_target_from_x(cr, x) else { return };
+    let now = Instant::now();
+    let preview_video = QL.with_borrow_mut(|slot| {
+        let s = slot.as_mut()?;
+        let m = s.media.as_mut()?;
+        s.scrub_pos = Some(target);
+        m.cached_pos = target;
+        if let AudioFade::ScrubSilent { target: t, .. } = &mut m.fade {
+            *t = target;
+        }
+        let can_preview = m.is_video
+            && (!m.is_audible() || matches!(m.fade, AudioFade::ScrubSilent { silenced: true, .. }))
+            && m.can_send_scrub_seek(now);
+        can_preview.then_some(target)
+    });
+    if let Some(t) = preview_video {
+        send_seek_now(hwnd, t, false);
+    }
+}
+
+/// Advances the smooth 150 ms release/attack envelope cleanly outside any `QL` borrow.
+unsafe fn on_fade_timer(hwnd: HWND) {
+    enum Step {
+        Stop,
+        SetVol(PlayerHandle, f32, bool),
+        RunSeek(f64),
+        FinishPause(PlayerHandle, f32),
+    }
+    let now = Instant::now();
+    let step = QL.with_borrow_mut(|slot| {
+        let Some(m) = slot.as_mut().and_then(|s| s.media.as_mut()) else { return Step::Stop };
+        if !m.ready {
+            m.fade = AudioFade::Idle;
+            return Step::Stop;
+        }
+        let target_v = if m.muted { 0.0 } else { m.volume };
+        match m.fade {
+            AudioFade::Idle => Step::Stop,
+            AudioFade::SeekRelease { target, from_gain, started, zero_held } => {
+                let elapsed = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+                if elapsed < FADE_RELEASE_MS {
+                    let g = release_gain(from_gain, elapsed, FADE_RELEASE_MS);
+                    m.fade_gain = g;
+                    Step::SetVol(m.handle(), target_v * g, false)
+                } else if !zero_held {
+                    m.fade_gain = 0.0;
+                    m.fade = AudioFade::SeekRelease { target, from_gain, started, zero_held: true };
+                    Step::SetVol(m.handle(), 0.0, false)
+                } else {
+                    m.fade_gain = 0.0;
+                    Step::RunSeek(target)
+                }
+            }
+            AudioFade::ScrubSilent { target, from_gain, started, silenced, zero_held } => {
+                if silenced {
+                    return Step::Stop;
+                }
+                let elapsed = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+                if elapsed < FADE_RELEASE_MS {
+                    let g = release_gain(from_gain, elapsed, FADE_RELEASE_MS);
+                    m.fade_gain = g;
+                    Step::SetVol(m.handle(), target_v * g, false)
+                } else if !zero_held {
+                    m.fade_gain = 0.0;
+                    m.fade = AudioFade::ScrubSilent { target, from_gain, started, silenced: false, zero_held: true };
+                    Step::SetVol(m.handle(), 0.0, false)
+                } else {
+                    m.fade_gain = 0.0;
+                    m.fade = AudioFade::ScrubSilent { target, from_gain, started, silenced: true, zero_held: true };
+                    Step::Stop
+                }
+            }
+            AudioFade::SeekWaitReady { started } => {
+                m.fade_gain = 0.0;
+                if now.saturating_duration_since(started).as_millis() >= FADE_SEEK_TIMEOUT_MS {
+                    m.seek_in_flight = false;
+                    m.fade = AudioFade::Attack { from_gain: 0.0, started: now };
+                }
+                Step::SetVol(m.handle(), 0.0, false)
+            }
+            AudioFade::Attack { from_gain, started } => {
+                let elapsed = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+                let g = attack_gain(from_gain, elapsed, FADE_ATTACK_MS);
+                m.fade_gain = g;
+                let done = g >= 0.999 || target_v <= 0.001;
+                if done {
+                    m.fade_gain = 1.0;
+                    m.fade = AudioFade::Idle;
+                }
+                Step::SetVol(m.handle(), target_v * g, done)
+            }
+            AudioFade::PauseRelease { from_gain, started, zero_held } => {
+                let elapsed = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+                if elapsed < FADE_RELEASE_MS {
+                    let g = release_gain(from_gain, elapsed, FADE_RELEASE_MS);
+                    m.fade_gain = g;
+                    Step::SetVol(m.handle(), target_v * g, false)
+                } else if !zero_held {
+                    m.fade_gain = 0.0;
+                    m.fade = AudioFade::PauseRelease { from_gain, started, zero_held: true };
+                    Step::SetVol(m.handle(), 0.0, false)
+                } else {
+                    m.fade_gain = 0.0;
+                    m.fade = AudioFade::Idle;
+                    m.playing = false;
+                    Step::FinishPause(m.handle(), m.volume)
+                }
+            }
+        }
+    });
+    match step {
+        Step::Stop => { KillTimer(hwnd, TIMER_FADE); }
+        Step::SetVol(handle, vol, done) => {
+            handle.set_raw_volume(vol);
+            if done {
+                KillTimer(hwnd, TIMER_FADE);
+            }
+        }
+        Step::RunSeek(target) => {
+            send_seek_now(hwnd, target, true);
+        }
+        Step::FinishPause(handle, restore_vol) => {
+            KillTimer(hwnd, TIMER_FADE);
+            handle.pause();
+            handle.set_raw_volume(restore_vol);
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+    }
+}
+
+unsafe fn do_seek_relative(hwnd: HWND, delta: f64) {
+    refresh_media_status();
+    let target = QL.with_borrow(|slot| {
+        let m = slot.as_ref()?.media.as_ref()?;
+        m.ready.then_some(m.cached_pos + delta)
+    });
+    if let Some(t) = target {
+        do_seek_secs(hwnd, t);
+    }
+}
+
+unsafe fn do_set_volume(vol: f32) {
+    let vol = vol.clamp(0.0, 1.0);
+    let handle = QL.with_borrow_mut(|slot| {
+        let s = slot.as_mut()?;
+        s.volume = vol;
+        s.muted = vol <= 0.001;
+        let m = s.media.as_mut()?;
+        m.volume = vol;
+        if vol > 0.0 {
+            m.muted = false;
+        }
+        if matches!(m.fade, AudioFade::Attack { .. }) {
+            m.fade = AudioFade::Idle;
+            m.fade_gain = 1.0;
+        }
+        // Only apply live volume immediately when not ducked for an active seek/scrub/pause release.
+        matches!(m.fade, AudioFade::Idle).then(|| m.handle())
+    });
+    if let Some(h) = handle {
+        h.set_volume(vol);
+    }
+}
+
+unsafe fn do_toggle_mute() {
+    let job = QL.with_borrow_mut(|slot| {
+        let s = slot.as_mut()?;
+        s.muted = !s.muted;
+        let muted = s.muted;
+        let handle = s.media.as_mut().map(|m| {
+            m.muted = muted;
+            m.handle()
+        });
+        Some((muted, handle))
+    });
+    if let Some((muted, Some(h))) = job {
+        h.set_mute(muted);
+    }
+}
+
+unsafe fn do_vol_at_x(cr: RECT, x: i32) {
+    let vol = QL.with_borrow(|slot| {
+        let s = slot.as_ref()?;
+        let l = compute_layout(cr, s.kind);
+        let w = (l.vol_bar.right - l.vol_bar.left).max(1);
+        Some(((x - l.vol_bar.left) as f32 / w as f32).clamp(0.0, 1.0))
+    });
+    if let Some(v) = vol {
+        do_set_volume(v);
+    }
+}
+
 unsafe fn paint(hwnd: HWND) {
+    // Poll live MFPlay playback position BEFORE borrowing QL mutably so STA COM calls never re-enter RefCell.
+    refresh_media_status();
+
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = std::mem::zeroed();
@@ -563,7 +1009,6 @@ unsafe fn paint(hwnd: HWND) {
                 blit_bitmap(mem, img, dest);
             }
             ViewContent::Video => {
-                // Video is rendered natively inside its child HWND by MFPlay; dark backdrop behind it.
                 ui::fill_rect_solid(mem, &area, 0x0010_1012);
             }
             ViewContent::Audio(info) => {
@@ -598,7 +1043,6 @@ unsafe fn paint(hwnd: HWND) {
             }
             ViewContent::Pdf(pdf) => {
                 let mut dest = fitted_rect(area, pdf.bmp.w, pdf.bmp.h, s.zoom, (s.pan.0, s.pan.1 - s.pdf_scroll as f64), ui::sc(14));
-                // Keep top of tall zoomed pages visible from top margin when not panned.
                 if s.zoom > 0.0 && dest.bottom - dest.top > area.bottom - area.top {
                     let h = dest.bottom - dest.top;
                     dest.top = area.top + ui::sc(14) - s.pdf_scroll;
@@ -662,20 +1106,18 @@ unsafe fn paint(hwnd: HWND) {
             ui::fill_rect_solid(mem, &RECT { left: 0, top: bt, right: cr.right, bottom: bt + 1 }, p.line);
 
             if matches!(s.kind, Kind::Video | Kind::Audio) {
-                let (pos, dur, playing, muted, vol) = if let Some(m) = s.media.as_mut() {
-                    let pos = m.position_secs();
+                let (pos, dur, playing, muted, vol) = if let Some(m) = s.media.as_ref() {
+                    let pos = s.scrub_pos.unwrap_or(m.cached_pos);
                     (pos, m.duration_secs, m.playing, m.muted, m.volume)
                 } else {
                     (0.0, 0.0, false, s.muted, s.volume)
                 };
-                // Play/Pause
                 if s.hover == Hit::PlayBtn {
                     ui::fill(mem, l.play_btn, winrust_common::style::mix(p.bg, p.text, 0.14), ui::sc(8));
                 }
                 SelectObject(mem, f_icon);
                 ui::text(mem, if playing { "\u{E769}" } else { "\u{E768}" }, l.play_btn, p.text, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
-                // Time labels + Seek bar
                 SelectObject(mem, f_sub);
                 let cur_t = format_time(pos);
                 let tot_t = format_time(dur);
@@ -696,7 +1138,6 @@ unsafe fn paint(hwnd: HWND) {
                     ui::fill(mem, RECT { left: fill_x - kr, top: cy - kr, right: fill_x + kr, bottom: cy + kr }, p.accent, kr * 2);
                 }
 
-                // Mute + Volume bar
                 if s.hover == Hit::MuteBtn {
                     ui::fill(mem, l.mute_btn, winrust_common::style::mix(p.bg, p.text, 0.14), ui::sc(8));
                 }
@@ -756,24 +1197,102 @@ unsafe fn paint(hwnd: HWND) {
     EndPaint(hwnd, &ps);
 }
 
-unsafe fn seek_at_x(s: &mut QlState, cr: RECT, x: i32) {
-    let l = compute_layout(cr, s.kind);
-    let w = (l.seek_bar.right - l.seek_bar.left).max(1);
-    let frac = ((x - l.seek_bar.left) as f64 / w as f64).clamp(0.0, 1.0);
-    if let Some(m) = s.media.as_mut() {
-        let target = m.duration_secs * frac;
-        m.seek_secs(target);
+unsafe fn handle_media_event(hwnd: HWND, ev: MediaEvent) {
+    let step = QL.with_borrow_mut(|slot| {
+        let s = slot.as_mut()?;
+        let m = s.media.as_mut()?;
+        if ev.epoch != m.epoch {
+            return None;
+        }
+        Some((m.epoch, m.handle(), m.volume, m.muted, ev))
+    });
+    let Some((epoch, handle, vol, muted, ev)) = step else { return };
+
+    match ev.kind {
+        MediaEventKind::ItemCreated => {
+            if let Some(item) = ev.item
+                && let Err(err) = handle.set_media_item(&item)
+            {
+                fail_media(epoch, err);
+            }
+        }
+        MediaEventKind::ItemReady => {
+            // Start playback at 0.0 volume and fade in smoothly over FADE_ATTACK_MS to avoid opening pops.
+            let initial_vol = if muted || vol <= 0.001 { vol } else { 0.0 };
+            let dur = handle.start_ready(initial_vol, muted);
+            let start_attack = QL.with_borrow_mut(|slot| {
+                let Some(m) = slot.as_mut().and_then(|s| s.media.as_mut()) else { return false };
+                if m.epoch != epoch {
+                    return false;
+                }
+                m.ready = true;
+                m.ended = false;
+                m.playing = true;
+                m.duration_secs = dur;
+                m.cached_pos = 0.0;
+                m.seek_in_flight = false;
+                if !m.muted && m.volume > 0.001 {
+                    m.fade_gain = 0.0;
+                    m.fade = AudioFade::Attack { from_gain: 0.0, started: Instant::now() };
+                    true
+                } else {
+                    m.fade_gain = 1.0;
+                    m.fade = AudioFade::Idle;
+                    false
+                }
+            });
+            if start_attack {
+                SetTimer(hwnd, TIMER_FADE, FADE_TICK_MS, None);
+            }
+        }
+        MediaEventKind::PositionSet => {
+            let start_attack = QL.with_borrow_mut(|slot| {
+                let Some(m) = slot.as_mut().and_then(|s| s.media.as_mut()) else { return false };
+                if m.epoch != epoch {
+                    return false;
+                }
+                m.seek_in_flight = false;
+                if matches!(m.fade, AudioFade::SeekWaitReady { .. }) {
+                    m.fade_gain = 0.0;
+                    m.fade = AudioFade::Attack { from_gain: 0.0, started: Instant::now() };
+                    return true;
+                }
+                false
+            });
+            if start_attack {
+                SetTimer(hwnd, TIMER_FADE, FADE_TICK_MS, None);
+            }
+        }
+        MediaEventKind::Ended => {
+            QL.with_borrow_mut(|slot| {
+                if let Some(m) = slot.as_mut().and_then(|s| s.media.as_mut())
+                    && m.epoch == epoch
+                {
+                    m.playing = false;
+                    m.ended = true;
+                    m.cached_pos = m.duration_secs;
+                }
+            });
+        }
+        MediaEventKind::Error(code) => {
+            fail_media(epoch, format!("Media Foundation error 0x{:08X}", code as u32));
+        }
     }
+    InvalidateRect(hwnd, ptr::null(), 0);
 }
 
-unsafe fn vol_at_x(s: &mut QlState, cr: RECT, x: i32) {
-    let l = compute_layout(cr, s.kind);
-    let w = (l.vol_bar.right - l.vol_bar.left).max(1);
-    let vol = ((x - l.vol_bar.left) as f32 / w as f32).clamp(0.0, 1.0);
-    s.volume = vol;
-    s.muted = vol <= 0.001;
-    if let Some(m) = s.media.as_mut() {
-        m.set_volume(vol);
+unsafe fn fail_media(epoch: u64, err: String) {
+    let old = QL.with_borrow_mut(|slot| {
+        let s = slot.as_mut()?;
+        if s.media.as_ref().is_none_or(|m| m.epoch != epoch) {
+            return None;
+        }
+        let m = s.media.take();
+        s.content = ViewContent::Error(err, None);
+        m
+    });
+    if let Some(m) = old {
+        m.shutdown();
     }
 }
 
@@ -782,6 +1301,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     match msg {
         WM_ERASEBKGND => 1,
         WM_PAINT => { paint(hwnd); 0 }
+        WM_ACTIVATE => {
+            let state = (wp & 0xFFFF) as u32;
+            if state == WA_INACTIVE && !OPENING.get() && !STEPPING.get() {
+                // Clicking anywhere outside Quick Look dismisses it immediately (just like clicking '×').
+                let epoch = REQ_GEN.load(Relaxed);
+                DISMISS_EPOCH.set(Some(epoch));
+                ShowWindow(hwnd, SW_HIDE);
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            0
+        }
+        WM_CLOSE => {
+            if let Some(ep) = DISMISS_EPOCH.take()
+                && ep != REQ_GEN.load(Relaxed)
+            {
+                return 0;
+            }
+            close();
+            0
+        }
         WM_NCHITTEST => {
             let def = DefWindowProcW(hwnd, msg, wp, lp);
             if def != HTCLIENT as isize {
@@ -804,13 +1343,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut cr);
-            QL.with_borrow(|slot| {
-                if let Some(s) = slot.as_ref() {
-                    if let Some(m) = s.media.as_ref() {
-                        m.resize_video(content_rect(cr, s.kind));
-                    }
-                }
+            let resize_job: Option<(PlayerHandle, RECT)> = QL.with_borrow(|slot| {
+                let s = slot.as_ref()?;
+                let m = s.media.as_ref()?;
+                Some((m.handle(), content_rect(cr, s.kind)))
             });
+            if let Some((handle, r)) = resize_job {
+                handle.resize_video(r);
+            }
             InvalidateRect(hwnd, ptr::null(), 0);
             0
         }
@@ -823,21 +1363,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             0
         }
+        WM_TIMER if wp == TIMER_FADE => {
+            on_fade_timer(hwnd);
+            0
+        }
         WM_COMMAND if wp == 1001 => {
-            QL.with_borrow_mut(|slot| {
-                if let Some(s) = slot.as_mut() {
-                    if let Some(m) = s.media.as_mut() { m.toggle_play(); }
-                }
-            });
+            do_toggle_play(hwnd);
             InvalidateRect(hwnd, ptr::null(), 0);
             0
         }
         WM_COMMAND if wp == 1002 => {
-            QL.with_borrow(|slot| {
-                if let Some(s) = slot.as_ref() {
-                    if let Some(m) = s.media.as_ref() { m.update_video(); }
-                }
-            });
+            let handle = QL.with_borrow(|slot| slot.as_ref().and_then(|s| s.media.as_ref()).filter(|m| m.ready).map(MediaSession::handle));
+            if let Some(h) = handle {
+                h.update_video();
+            }
             0
         }
         m if m == wm::WM_QL_READY => {
@@ -874,59 +1413,55 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         m if m == wm::WM_QL_MEDIA => {
             let ev = *Box::from_raw(wp as *mut MediaEvent);
-            QL.with_borrow_mut(|slot| {
-                let Some(s) = slot.as_mut() else { return };
-                if let Some(m) = s.media.as_mut() {
-                    if let Err(err) = m.on_event(ev) {
-                        if let Some(old) = s.media.take() {
-                            old.shutdown();
-                        }
-                        s.content = ViewContent::Error(err, None);
-                    }
-                }
-            });
-            InvalidateRect(hwnd, ptr::null(), 0);
+            handle_media_event(hwnd, ev);
             0
         }
         WM_MOUSEMOVE => {
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut cr);
-            let mut need_paint = false;
-            let mut start_track = false;
-            QL.with_borrow_mut(|slot| {
-                let Some(s) = slot.as_mut() else { return };
+            enum MoveAct { None, Seek, Vol, Repaint, Track(bool) }
+            let act = QL.with_borrow_mut(|slot| {
+                let Some(s) = slot.as_mut() else { return MoveAct::None };
                 if s.scrub_seek {
-                    seek_at_x(s, cr, x);
-                    need_paint = true;
-                    return;
+                    return MoveAct::Seek;
                 }
                 if s.scrub_vol {
-                    vol_at_x(s, cr, x);
-                    need_paint = true;
-                    return;
+                    return MoveAct::Vol;
                 }
                 if let Some((px, py)) = s.pan_drag {
                     s.pan.0 += (x - px) as f64;
                     s.pan.1 += (y - py) as f64;
                     s.pan_drag = Some((x, y));
-                    need_paint = true;
-                    return;
+                    return MoveAct::Repaint;
                 }
                 let h = hit_test(cr, s.kind, x, y);
-                if h != s.hover {
+                let changed = h != s.hover;
+                if changed {
                     s.hover = h;
-                    need_paint = true;
                 }
                 if !s.tracking {
                     s.tracking = true;
-                    start_track = true;
+                    return MoveAct::Track(changed);
                 }
+                if changed { MoveAct::Repaint } else { MoveAct::None }
             });
-            if start_track {
-                let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-                TrackMouseEvent(&mut tme);
+            match act {
+                MoveAct::Seek => {
+                    update_scrub_at_x(hwnd, cr, x);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                MoveAct::Vol => {
+                    do_vol_at_x(cr, x);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                MoveAct::Repaint => { InvalidateRect(hwnd, ptr::null(), 0); }
+                MoveAct::Track(changed) => {
+                    let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    TrackMouseEvent(&mut tme);
+                    if changed { InvalidateRect(hwnd, ptr::null(), 0); }
+                }
+                MoveAct::None => {}
             }
-            if need_paint { InvalidateRect(hwnd, ptr::null(), 0); }
             0
         }
         WM_MOUSELEAVE => {
@@ -942,40 +1477,39 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_LBUTTONDOWN => {
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut cr);
-            enum Act { None, Close, Open, PdfPrev, PdfNext }
-            let mut act = Act::None;
-            QL.with_borrow_mut(|slot| {
-                let Some(s) = slot.as_mut() else { return };
+            enum Act { None, Close, Open, Play, Seek, Mute, Vol, PdfPrev, PdfNext, Pan }
+            let act = QL.with_borrow_mut(|slot| {
+                let Some(s) = slot.as_mut() else { return Act::None };
                 match hit_test(cr, s.kind, x, y) {
-                    Hit::CloseBtn => act = Act::Close,
-                    Hit::OpenBtn => act = Act::Open,
-                    Hit::PlayBtn => { if let Some(m) = s.media.as_mut() { m.toggle_play(); } }
+                    Hit::CloseBtn => Act::Close,
+                    Hit::OpenBtn => Act::Open,
+                    Hit::PlayBtn => Act::Play,
                     Hit::SeekBar => {
                         s.scrub_seek = true;
-                        SetCapture(hwnd);
-                        seek_at_x(s, cr, x);
+                        Act::Seek
                     }
-                    Hit::MuteBtn => {
-                        s.muted = !s.muted;
-                        if let Some(m) = s.media.as_mut() { m.toggle_mute(); }
-                    }
+                    Hit::MuteBtn => Act::Mute,
                     Hit::VolBar => {
                         s.scrub_vol = true;
-                        SetCapture(hwnd);
-                        vol_at_x(s, cr, x);
+                        Act::Vol
                     }
-                    Hit::PdfPrev => act = Act::PdfPrev,
-                    Hit::PdfNext => act = Act::PdfNext,
+                    Hit::PdfPrev => Act::PdfPrev,
+                    Hit::PdfNext => Act::PdfNext,
                     Hit::None => {
-                        if matches!(s.kind, Kind::Image | Kind::Pdf) && s.zoom > 0.0 {
+                        let area = content_rect(cr, s.kind);
+                        let in_content = pt_in(area, x, y);
+                        if matches!(s.kind, Kind::Image | Kind::Pdf) && s.zoom > 0.0 && in_content {
                             s.pan_drag = Some((x, y));
-                            SetCapture(hwnd);
-                        } else if s.kind == Kind::Audio {
-                            if let Some(m) = s.media.as_mut() { m.toggle_play(); }
+                            Act::Pan
+                        } else if s.kind == Kind::Audio && in_content {
+                            Act::Play
+                        } else {
+                            Act::None
                         }
                     }
                 }
             });
+            // Perform all Win32 capture and COM media calls OUTSIDE the QL borrow!
             match act {
                 Act::Close => close(),
                 Act::Open => {
@@ -985,6 +1519,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         activate(owner, p, false);
                     }
                 }
+                Act::Play => {
+                    do_toggle_play(hwnd);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                Act::Seek => {
+                    SetCapture(hwnd);
+                    begin_scrub_at_x(hwnd, cr, x);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                Act::Mute => {
+                    do_toggle_mute();
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                Act::Vol => {
+                    SetCapture(hwnd);
+                    do_vol_at_x(cr, x);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                Act::Pan => {
+                    SetCapture(hwnd);
+                }
                 Act::PdfPrev => request_pdf_page(-1),
                 Act::PdfNext => request_pdf_page(1),
                 Act::None => { InvalidateRect(hwnd, ptr::null(), 0); }
@@ -992,16 +1547,34 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
-            QL.with_borrow_mut(|slot| {
-                if let Some(s) = slot.as_mut() {
-                    if s.scrub_seek || s.scrub_vol || s.pan_drag.is_some() {
-                        s.scrub_seek = false;
-                        s.scrub_vol = false;
-                        s.pan_drag = None;
-                        if GetCapture() == hwnd { ReleaseCapture(); }
-                    }
+            let is_up = msg == WM_LBUTTONUP;
+            // Clear drag flags BEFORE calling ReleaseCapture() — ReleaseCapture synchronously fires WM_CAPTURECHANGED!
+            let (need_release, commit_seek, resume_attack) = QL.with_borrow_mut(|slot| {
+                let Some(s) = slot.as_mut() else { return (false, None, false) };
+                let was_seek = s.scrub_seek;
+                let final_pos = s.scrub_pos.take();
+                let active = s.scrub_seek || s.scrub_vol || s.pan_drag.is_some();
+                s.scrub_seek = false;
+                s.scrub_vol = false;
+                s.pan_drag = None;
+                let mut resume = false;
+                if was_seek && !is_up
+                    && let Some(m) = s.media.as_mut()
+                    && matches!(m.fade, AudioFade::ScrubSilent { .. })
+                {
+                    m.fade = AudioFade::Attack { from_gain: m.fade_gain, started: Instant::now() };
+                    resume = true;
                 }
+                (active && is_up, (was_seek && is_up).then_some(final_pos).flatten(), resume)
             });
+            if need_release && GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+            if let Some(pos) = commit_seek {
+                do_seek_secs(hwnd, pos);
+            } else if resume_attack {
+                SetTimer(hwnd, TIMER_FADE, FADE_TICK_MS, None);
+            }
             InvalidateRect(hwnd, ptr::null(), 0);
             0
         }
@@ -1055,13 +1628,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 Kind::Video | Kind::Audio => {
-                    QL.with_borrow_mut(|slot| {
-                        if let Some(s) = slot.as_mut() {
-                            let step = if delta > 0 { 0.05 } else { -0.05 };
-                            s.volume = (s.volume + step).clamp(0.0, 1.0);
-                            if let Some(m) = s.media.as_mut() { m.set_volume(s.volume); }
-                        }
-                    });
+                    let cur = QL.with_borrow(|q| q.as_ref().map_or(0.85, |s| s.volume));
+                    let step = if delta > 0 { 0.05 } else { -0.05 };
+                    do_set_volume(cur + step);
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 Kind::Info => {}
@@ -1113,7 +1682,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 VK_LEFT => {
                     if matches!(kind, Kind::Video | Kind::Audio) {
-                        QL.with_borrow_mut(|q| if let Some(s) = q.as_mut() { if let Some(m) = s.media.as_mut() { m.seek_relative(-5.0); } });
+                        do_seek_relative(hwnd, -5.0);
                         InvalidateRect(hwnd, ptr::null(), 0);
                     } else if kind == Kind::Pdf {
                         request_pdf_page(-1);
@@ -1123,7 +1692,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 VK_RIGHT => {
                     if matches!(kind, Kind::Video | Kind::Audio) {
-                        QL.with_borrow_mut(|q| if let Some(s) = q.as_mut() { if let Some(m) = s.media.as_mut() { m.seek_relative(5.0); } });
+                        do_seek_relative(hwnd, 5.0);
                         InvalidateRect(hwnd, ptr::null(), 0);
                     } else if kind == Kind::Pdf {
                         request_pdf_page(1);
@@ -1146,14 +1715,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                 }
                 0x4B => { // 'K' play/pause
-                    QL.with_borrow_mut(|q| if let Some(s) = q.as_mut() { if let Some(m) = s.media.as_mut() { m.toggle_play(); } });
+                    do_toggle_play(hwnd);
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 0x4D => { // 'M' mute
-                    QL.with_borrow_mut(|q| if let Some(s) = q.as_mut() {
-                        s.muted = !s.muted;
-                        if let Some(m) = s.media.as_mut() { m.toggle_mute(); }
-                    });
+                    do_toggle_mute();
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 VK_OEM_PLUS | VK_ADD => {
@@ -1184,8 +1750,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_MEDIA);
+            KillTimer(hwnd, TIMER_FADE);
             REQ_GEN.fetch_add(1, Relaxed);
-            if let Some(mut s) = QL.with_borrow_mut(Option::take) {
+            DISMISS_EPOCH.set(None);
+            // Take QlState out of RefCell BEFORE calling media.shutdown() so DestroyWindow/COM never re-enter QL!
+            let taken = QL.with_borrow_mut(Option::take);
+            if let Some(mut s) = taken {
                 if let Some(m) = s.media.take() {
                     m.shutdown();
                 }
@@ -1208,5 +1778,96 @@ mod tests {
         assert_eq!(r.bottom - r.top, 400);
         assert_eq!(r.top, 140);
         assert_eq!(r.bottom, 540);
+    }
+
+    #[test]
+    fn seek_and_volume_bars_span_full_bottom_bar_height() {
+        ui::set_dpi(96);
+        let rc = RECT { left: 0, top: 0, right: 920, bottom: 660 };
+        let l = compute_layout(rc, Kind::Audio);
+        let bt = rc.bottom - bar_h(Kind::Audio);
+        assert_eq!(l.seek_bar.top, bt);
+        assert_eq!(l.seek_bar.bottom, rc.bottom);
+        let mid_x = (l.seek_bar.left + l.seek_bar.right) / 2;
+        assert!(hit_test(rc, Kind::Audio, mid_x, bt + 1) == Hit::SeekBar);
+        assert!(hit_test(rc, Kind::Audio, mid_x, rc.bottom - 1) == Hit::SeekBar);
+        assert!(hit_test(rc, Kind::Audio, mid_x, bt - 1) == Hit::None);
+    }
+
+    #[test]
+    fn quicklook_loads_image_without_stuck_loading_and_dismisses_on_deactivate() {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+        unsafe { let _ = OleInitialize(None); }
+
+        // Create a valid tiny 2x2 24-bit BMP image on disk.
+        let base = std::env::temp_dir().join(format!("rx-ql-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let img_path = base.join("sample.bmp");
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(54u32 + 16).to_le_bytes()); // file size
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes()); // pixel offset
+        bmp.extend_from_slice(&40u32.to_le_bytes()); // DIB header size
+        bmp.extend_from_slice(&2i32.to_le_bytes()); // width
+        bmp.extend_from_slice(&2i32.to_le_bytes()); // height
+        bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
+        bmp.extend_from_slice(&24u16.to_le_bytes()); // bpp
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        bmp.extend_from_slice(&16u32.to_le_bytes()); // image size (2 rows * 8 bytes padded)
+        bmp.extend_from_slice(&[0u8; 16]);
+        bmp.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0]);
+        std::fs::write(&img_path, &bmp).unwrap();
+
+        let owner = unsafe {
+            let inst = GetModuleHandleW(ptr::null());
+            CreateWindowExW(0, w("STATIC").as_ptr(), ptr::null(), WS_POPUP, 0, 0, 200, 200, ptr::null_mut(), ptr::null_mut(), inst, ptr::null())
+        };
+        assert!(!owner.is_null());
+
+        unsafe { show_path(owner, img_path.clone(), false) };
+        let ql_hwnd = QL.with_borrow(|q| q.as_ref().map(|s| s.hwnd)).expect("ql window");
+        assert!(!ql_hwnd.is_null());
+
+        // Pump messages until WM_QL_READY delivers the decoded image (must NOT stay ViewContent::Loading).
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        let mut loaded_dims = None;
+        while Instant::now() < deadline {
+            while unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
+            }
+            loaded_dims = QL.with_borrow(|q| match q.as_ref().map(|s| &s.content) {
+                Some(ViewContent::Image(b)) => Some((b.orig_w, b.orig_h)),
+                _ => None,
+            });
+            if loaded_dims.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(loaded_dims, Some((2, 2)), "image must decode and leave Loading state");
+
+        // Simulating a scrub/pan capture release must NOT panic via re-entrant WM_CAPTURECHANGED.
+        QL.with_borrow_mut(|q| if let Some(s) = q.as_mut() { s.scrub_seek = true; });
+        unsafe {
+            SetCapture(ql_hwnd);
+            SendMessageW(ql_hwnd, WM_LBUTTONUP, 0, 0);
+        }
+
+        // Clicking outside sends WM_ACTIVATE(WA_INACTIVE) -> hides immediately and closes via WM_CLOSE.
+        unsafe { SendMessageW(ql_hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0) };
+        assert!(!is_open(), "Quick Look must hide immediately on click outside");
+        while unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        }
+        assert!(QL.with_borrow(Option::is_none), "Quick Look state must be cleaned up after WM_CLOSE");
+
+        unsafe {
+            DestroyWindow(owner);
+            OleUninitialize();
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

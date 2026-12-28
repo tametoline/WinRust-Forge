@@ -1,11 +1,12 @@
 //! Native Windows Media Foundation (`MFPlay`) audio & video player for Quick Look.
-//! Hardware-accelerated GPU playback straight into a child Win32 HWND with Play/Pause, seek,
-//! volume, mute, and clean shutdown on file switch or close.
+//! Hardware-accelerated GPU playback straight into a child Win32 HWND with Play/Pause, throttled
+//! non-reentrant seek, volume, mute, and clean shutdown on file switch or close.
 #![allow(unsafe_op_in_unsafe_fn)]
 use std::{
     path::Path,
     ptr,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
+    time::Instant,
 };
 use windows::{
     Win32::{
@@ -14,11 +15,12 @@ use windows::{
             IMFPMediaItem, IMFPMediaPlayer, IMFPMediaPlayerCallback, IMFPMediaPlayerCallback_Impl,
             MFP_CREATION_OPTIONS, MFP_EVENT_HEADER, MFP_EVENT_TYPE_ERROR,
             MFP_EVENT_TYPE_MEDIAITEM_CREATED, MFP_EVENT_TYPE_MEDIAITEM_SET,
-            MFP_EVENT_TYPE_PLAYBACK_ENDED, MFP_MEDIAITEM_CREATED_EVENT, MFP_MEDIAPLAYER_STATE_PAUSED,
+            MFP_EVENT_TYPE_PLAYBACK_ENDED, MFP_EVENT_TYPE_POSITION_SET,
+            MFP_MEDIAITEM_CREATED_EVENT, MFP_MEDIAPLAYER_STATE_PAUSED,
             MFP_MEDIAPLAYER_STATE_PLAYING, MFP_POSITIONTYPE_100NS, MFPCreateMediaPlayer,
         },
         System::{
-            Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0, PropVariantClear},
+            Com::StructuredStorage::PROPVARIANT,
             Variant::{VT_I8, VT_UI8},
         },
         UI::WindowsAndMessaging::PostMessageW as WinPostMessageW,
@@ -32,39 +34,70 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
-unsafe fn propvar_i64(pv: &mut PROPVARIANT) -> Option<i64> {
+unsafe fn propvar_i64(pv: &PROPVARIANT) -> Option<i64> {
     let vt = pv.Anonymous.Anonymous.vt;
-    let val = if vt == VT_I8 {
+    if vt == VT_I8 {
         Some(pv.Anonymous.Anonymous.Anonymous.hVal)
     } else if vt == VT_UI8 {
         Some(pv.Anonymous.Anonymous.Anonymous.uhVal as i64)
     } else {
         None
-    };
-    let _ = PropVariantClear(pv);
-    val
-}
-
-fn propvar_from_i64(val: i64) -> PROPVARIANT {
-    PROPVARIANT {
-        Anonymous: PROPVARIANT_0 {
-            Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
-                vt: VT_I8,
-                wReserved1: 0,
-                wReserved2: 0,
-                wReserved3: 0,
-                Anonymous: PROPVARIANT_0_0_0 { hVal: val },
-            }),
-        },
     }
 }
 
 const TICKS_PER_SEC: f64 = 10_000_000.0;
+pub(crate) const FADE_RELEASE_MS: f32 = 70.0;
+pub(crate) const FADE_ATTACK_MS: f32 = 70.0;
+pub(crate) const FADE_SEEK_TIMEOUT_MS: u128 = 90;
+
+/// Smooth raised-cosine squared curve (`0.0..=1.0` -> `0.0..=1.0`): zero slope at both ends and smooth in dB.
+pub(crate) fn smooth_curve(u: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    let s = 0.5 - 0.5 * (u * std::f32::consts::PI).cos();
+    s * s
+}
+
+/// Evaluates an attack ramp from `from_gain` to `1.0` over `duration_ms`.
+pub(crate) fn attack_gain(from_gain: f32, elapsed_ms: f32, duration_ms: f32) -> f32 {
+    let from = from_gain.clamp(0.0, 1.0);
+    if duration_ms <= 0.0 {
+        return 1.0;
+    }
+    let s = smooth_curve(elapsed_ms / duration_ms);
+    (from + (1.0 - from) * s).clamp(0.0, 1.0)
+}
+
+/// Evaluates a release ramp from `from_gain` down to `0.0` over `duration_ms`.
+pub(crate) fn release_gain(from_gain: f32, elapsed_ms: f32, duration_ms: f32) -> f32 {
+    let from = from_gain.clamp(0.0, 1.0);
+    if duration_ms <= 0.0 {
+        return 0.0;
+    }
+    let s = smooth_curve(1.0 - (elapsed_ms / duration_ms).clamp(0.0, 1.0));
+    (from * s).clamp(0.0, 1.0)
+}
+
+/// Smooth 150 ms release / attack envelope state machine eliminating pops during seek, scrub, and play/pause.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AudioFade {
+    Idle,
+    /// Smoothly fading down to 0.0 over `FADE_RELEASE_MS` before calling `SetPosition(target)`.
+    SeekRelease { target: f64, from_gain: f32, started: Instant, zero_held: bool },
+    /// Fading to 0.0 and holding silence while the user drags the scrub thumb.
+    ScrubSilent { target: f64, from_gain: f32, started: Instant, silenced: bool, zero_held: bool },
+    /// `SetPosition` was sent at 0.0; waiting for `PositionSet` (or timeout) before fading back in.
+    SeekWaitReady { started: Instant },
+    /// Smoothly ramping volume from `from_gain` -> 1.0 over `FADE_ATTACK_MS`.
+    Attack { from_gain: f32, started: Instant },
+    /// Smoothly fading down to 0.0 over `FADE_RELEASE_MS` before calling `Pause()`.
+    PauseRelease { from_gain: f32, started: Instant, zero_held: bool },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MediaEventKind {
     ItemCreated,
     ItemReady,
+    PositionSet,
     Ended,
     Error(i32),
 }
@@ -88,7 +121,10 @@ impl IMFPMediaPlayerCallback_Impl for Callback_Impl {
         }
         unsafe {
             let h = &*header;
-            let event = if h.hrEvent.is_err() {
+            let event = if h.eEventType == MFP_EVENT_TYPE_POSITION_SET {
+                // A transient seek rejection (e.g. rapid scrub or non-seekable stream) must never tear down playback.
+                Some(MediaEvent { epoch: self.epoch, kind: MediaEventKind::PositionSet, item: None })
+            } else if h.hrEvent.is_err() {
                 Some(MediaEvent { epoch: self.epoch, kind: MediaEventKind::Error(h.hrEvent.0), item: None })
             } else if h.eEventType == MFP_EVENT_TYPE_MEDIAITEM_CREATED {
                 let created = &*(header as *const MFP_MEDIAITEM_CREATED_EVENT);
@@ -113,6 +149,134 @@ impl IMFPMediaPlayerCallback_Impl for Callback_Impl {
     }
 }
 
+/// Lightweight COM handle snapshot so callers can execute MFPlay STA calls **outside** any `RefCell` borrow.
+#[derive(Clone)]
+pub(crate) struct PlayerHandle {
+    player: IMFPMediaPlayer,
+    video_hwnd: HWND,
+    pub(crate) is_video: bool,
+}
+
+impl PlayerHandle {
+    pub(crate) unsafe fn set_media_item(&self, item: &IMFPMediaItem) -> Result<(), String> {
+        self.player.SetMediaItem(item).map_err(|e| e.to_string())
+    }
+
+    pub(crate) unsafe fn start_ready(&self, volume: f32, muted: bool) -> f64 {
+        let dur = self
+            .player
+            .GetDuration(&MFP_POSITIONTYPE_100NS)
+            .ok()
+            .and_then(|pv| propvar_i64(&pv))
+            .map_or(0.0, |ticks| (ticks.max(0) as f64) / TICKS_PER_SEC);
+        let _ = self.player.SetVolume(volume.clamp(0.0, 1.0));
+        let _ = self.player.SetMute(muted);
+        let _ = self.player.Play();
+        if self.is_video {
+            let _ = self.player.UpdateVideo();
+        }
+        dur
+    }
+
+    pub(crate) unsafe fn play(&self) {
+        let _ = self.player.Play();
+    }
+
+    pub(crate) unsafe fn pause(&self) {
+        let _ = self.player.Pause();
+    }
+
+    /// Sets the live session gain directly without altering the user's mute state (used by micro fade envelopes).
+    pub(crate) unsafe fn set_raw_volume(&self, vol: f32) {
+        let _ = self.player.SetVolume(vol.clamp(0.0, 1.0));
+    }
+
+    pub(crate) unsafe fn query_status(&self, duration_secs: f64, was_playing: bool, ended: bool) -> (f64, bool, bool) {
+        let mut playing = was_playing;
+        let mut is_ended = ended;
+        if let Ok(st) = self.player.GetState() {
+            if st == MFP_MEDIAPLAYER_STATE_PLAYING {
+                playing = true;
+                is_ended = false;
+            } else if st == MFP_MEDIAPLAYER_STATE_PAUSED {
+                playing = false;
+            }
+        }
+        if is_ended {
+            return (duration_secs, false, true);
+        }
+        let pos = self
+            .player
+            .GetPosition(&MFP_POSITIONTYPE_100NS)
+            .ok()
+            .and_then(|pv| propvar_i64(&pv))
+            .map_or(0.0, |t| {
+                let s = (t.max(0) as f64) / TICKS_PER_SEC;
+                if duration_secs > 0.0 { s.min(duration_secs) } else { s }
+            });
+        (pos, playing, is_ended)
+    }
+
+    pub(crate) unsafe fn toggle_play(&self, was_playing: bool, ended: bool) -> (bool, bool) {
+        if ended {
+            let _ = self.seek_secs(0.0, 0.0);
+            let _ = self.player.Play();
+            return (true, false);
+        }
+        let state = self.player.GetState().ok();
+        if state == Some(MFP_MEDIAPLAYER_STATE_PLAYING) || (state.is_none() && was_playing) {
+            let _ = self.player.Pause();
+            (false, false)
+        } else {
+            let _ = self.player.Play();
+            (true, false)
+        }
+    }
+
+    pub(crate) unsafe fn seek_secs(&self, secs: f64, duration_secs: f64) -> bool {
+        let clamped = if duration_secs > 0.0 {
+            // Leave a tiny 50ms margin before EOF so audio decoders don't reject exact-end seeks.
+            let max_pos = (duration_secs - 0.05).max(0.0);
+            secs.clamp(0.0, max_pos)
+        } else {
+            secs.max(0.0)
+        };
+        let ticks = (clamped * TICKS_PER_SEC).round() as i64;
+        let pv = PROPVARIANT::from(ticks);
+        let ok = self.player.SetPosition(&MFP_POSITIONTYPE_100NS, &pv).is_ok();
+        if self.is_video {
+            let _ = self.player.UpdateVideo();
+        }
+        ok
+    }
+
+    pub(crate) unsafe fn set_volume(&self, vol: f32) {
+        let vol = vol.clamp(0.0, 1.0);
+        if vol > 0.0 {
+            let _ = self.player.SetMute(false);
+        }
+        let _ = self.player.SetVolume(vol);
+    }
+
+    pub(crate) unsafe fn set_mute(&self, muted: bool) {
+        let _ = self.player.SetMute(muted);
+    }
+
+    pub(crate) unsafe fn resize_video(&self, r: RECT) {
+        if !self.video_hwnd.is_null() && IsWindow(self.video_hwnd) != 0 {
+            MoveWindow(self.video_hwnd, r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1), 1);
+            let _ = self.player.UpdateVideo();
+            InvalidateRect(self.video_hwnd, ptr::null(), 0);
+        }
+    }
+
+    pub(crate) unsafe fn update_video(&self) {
+        if self.is_video {
+            let _ = self.player.UpdateVideo();
+        }
+    }
+}
+
 pub(crate) struct MediaSession {
     player: IMFPMediaPlayer,
     video_hwnd: HWND,
@@ -122,6 +286,11 @@ pub(crate) struct MediaSession {
     pub(crate) playing: bool,
     pub(crate) ended: bool,
     pub(crate) duration_secs: f64,
+    pub(crate) cached_pos: f64,
+    pub(crate) seek_in_flight: bool,
+    pub(crate) last_seek_at: Option<Instant>,
+    pub(crate) fade: AudioFade,
+    pub(crate) fade_gain: f32,
     pub(crate) muted: bool,
     pub(crate) volume: f32,
 }
@@ -180,7 +349,7 @@ impl MediaSession {
         volume: f32,
         muted: bool,
     ) -> Result<Self, String> {
-        let epoch = MEDIA_GEN.fetch_add(1, Relaxed);
+        let epoch = MEDIA_GEN.fetch_add(1, Relaxed) + 1;
         let video_hwnd = if is_video {
             ensure_video_class();
             let inst = GetModuleHandleW(ptr::null());
@@ -225,7 +394,6 @@ impl MediaSession {
 
         let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         let wide = crate::jobs::long_path(&abs);
-        // MFPlay does not like the \\?\ verbatim prefix for regular paths under MAX_PATH; long_path only adds it when needed.
         if let Err(e) = player.CreateMediaItemFromURL(PCWSTR(wide.as_ptr()), false, 0, None) {
             let _ = player.Shutdown();
             if !video_hwnd.is_null() {
@@ -243,141 +411,44 @@ impl MediaSession {
             playing: false,
             ended: false,
             duration_secs: 0.0,
+            cached_pos: 0.0,
+            seek_in_flight: false,
+            last_seek_at: None,
+            fade: AudioFade::Idle,
+            fade_gain: 1.0,
             muted,
             volume: volume.clamp(0.0, 1.0),
         })
     }
 
-    pub(crate) unsafe fn on_event(&mut self, ev: MediaEvent) -> Result<(), String> {
-        if ev.epoch != self.epoch {
-            return Ok(());
-        }
-        match ev.kind {
-            MediaEventKind::ItemCreated => {
-                if let Some(item) = ev.item {
-                    self.player.SetMediaItem(&item).map_err(|e| e.to_string())?;
-                }
-            }
-            MediaEventKind::ItemReady => {
-                self.ready = true;
-                self.ended = false;
-                if let Ok(mut pv) = self.player.GetDuration(&MFP_POSITIONTYPE_100NS) {
-                    if let Some(ticks) = propvar_i64(&mut pv) {
-                        self.duration_secs = (ticks.max(0) as f64) / TICKS_PER_SEC;
-                    }
-                }
-                let _ = self.player.SetVolume(self.volume);
-                let _ = self.player.SetMute(self.muted);
-                let _ = self.player.Play();
-                self.playing = true;
-                if self.is_video {
-                    let _ = self.player.UpdateVideo();
-                }
-            }
-            MediaEventKind::Ended => {
-                self.playing = false;
-                self.ended = true;
-            }
-            MediaEventKind::Error(code) => {
-                return Err(format!("Media Foundation error 0x{:08X}", code as u32));
-            }
-        }
-        Ok(())
+    pub(crate) fn is_audible(&self) -> bool {
+        self.ready && self.playing && !self.muted && self.volume > 0.001
     }
 
-    pub(crate) unsafe fn toggle_play(&mut self) {
+    pub(crate) fn handle(&self) -> PlayerHandle {
+        PlayerHandle {
+            player: self.player.clone(),
+            video_hwnd: self.video_hwnd,
+            is_video: self.is_video,
+        }
+    }
+
+    /// True when a throttled scrub seek may be sent right now without flooding MFPlay.
+    pub(crate) fn can_send_scrub_seek(&self, now: Instant) -> bool {
         if !self.ready {
-            return;
+            return false;
         }
-        if self.ended {
-            self.seek_secs(0.0);
-            let _ = self.player.Play();
-            self.playing = true;
-            self.ended = false;
-            return;
-        }
-        let state = self.player.GetState().ok();
-        if state == Some(MFP_MEDIAPLAYER_STATE_PLAYING) || (state.is_none() && self.playing) {
-            let _ = self.player.Pause();
-            self.playing = false;
+        let elapsed_ms = self.last_seek_at.map_or(u128::MAX, |t| now.saturating_duration_since(t).as_millis());
+        if self.seek_in_flight {
+            elapsed_ms >= 250 // safety valve if a codec skips MFP_EVENT_TYPE_POSITION_SET
         } else {
-            let _ = self.player.Play();
-            self.playing = true;
-        }
-    }
-
-    pub(crate) unsafe fn position_secs(&mut self) -> f64 {
-        if !self.ready {
-            return 0.0;
-        }
-        if let Ok(st) = self.player.GetState() {
-            if st == MFP_MEDIAPLAYER_STATE_PLAYING {
-                self.playing = true;
-                self.ended = false;
-            } else if st == MFP_MEDIAPLAYER_STATE_PAUSED {
-                self.playing = false;
-            }
-        }
-        if self.ended {
-            return self.duration_secs;
-        }
-        self.player
-            .GetPosition(&MFP_POSITIONTYPE_100NS)
-            .ok()
-            .and_then(|mut pv| propvar_i64(&mut pv))
-            .map_or(0.0, |t| ((t.max(0) as f64) / TICKS_PER_SEC).min(self.duration_secs.max(0.0)))
-    }
-
-    pub(crate) unsafe fn seek_secs(&mut self, secs: f64) {
-        if !self.ready {
-            return;
-        }
-        let clamped = if self.duration_secs > 0.0 { secs.clamp(0.0, self.duration_secs) } else { secs.max(0.0) };
-        let ticks = (clamped * TICKS_PER_SEC).round() as i64;
-        let pv = propvar_from_i64(ticks);
-        let _ = self.player.SetPosition(&MFP_POSITIONTYPE_100NS, &pv);
-        self.ended = false;
-        if self.is_video {
-            let _ = self.player.UpdateVideo();
-        }
-    }
-
-    pub(crate) unsafe fn seek_relative(&mut self, delta: f64) {
-        let cur = self.position_secs();
-        self.seek_secs(cur + delta);
-    }
-
-    pub(crate) unsafe fn set_volume(&mut self, vol: f32) {
-        self.volume = vol.clamp(0.0, 1.0);
-        if self.volume > 0.0 {
-            self.muted = false;
-            let _ = self.player.SetMute(false);
-        }
-        let _ = self.player.SetVolume(self.volume);
-    }
-
-    pub(crate) unsafe fn toggle_mute(&mut self) {
-        self.muted = !self.muted;
-        let _ = self.player.SetMute(self.muted);
-    }
-
-    pub(crate) unsafe fn resize_video(&self, r: RECT) {
-        if !self.video_hwnd.is_null() {
-            MoveWindow(self.video_hwnd, r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1), 1);
-            let _ = self.player.UpdateVideo();
-            InvalidateRect(self.video_hwnd, ptr::null(), 0);
-        }
-    }
-
-    pub(crate) unsafe fn update_video(&self) {
-        if self.is_video && self.ready {
-            let _ = self.player.UpdateVideo();
+            elapsed_ms >= 75
         }
     }
 
     pub(crate) unsafe fn shutdown(self) {
         let _ = self.player.Shutdown();
-        if !self.video_hwnd.is_null() {
+        if !self.video_hwnd.is_null() && IsWindow(self.video_hwnd) != 0 {
             DestroyWindow(self.video_hwnd);
         }
     }
@@ -398,7 +469,7 @@ pub(crate) fn format_time(secs: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_time;
+    use super::*;
 
     #[test]
     fn media_time_formats_cleanly() {
@@ -406,5 +477,130 @@ mod tests {
         assert_eq!(format_time(9.4), "0:09");
         assert_eq!(format_time(125.0), "2:05");
         assert_eq!(format_time(3661.0), "1:01:01");
+    }
+
+    #[test]
+    fn attack_and_release_curves_are_smooth_and_monotonic() {
+        assert_eq!(attack_gain(0.0, 0.0, FADE_ATTACK_MS), 0.0);
+        let a1 = attack_gain(0.0, 15.0, FADE_ATTACK_MS);
+        let a2 = attack_gain(0.0, 35.0, FADE_ATTACK_MS);
+        let a3 = attack_gain(0.0, 55.0, FADE_ATTACK_MS);
+        assert!(a1 > 0.0 && a1 < a2 && a2 < a3 && a3 < 1.0);
+        assert_eq!(attack_gain(0.0, FADE_ATTACK_MS, FADE_ATTACK_MS), 1.0);
+        assert_eq!(attack_gain(0.4, 0.0, FADE_ATTACK_MS), 0.4);
+        assert_eq!(attack_gain(0.4, FADE_ATTACK_MS, FADE_ATTACK_MS), 1.0);
+
+        assert_eq!(release_gain(1.0, 0.0, FADE_RELEASE_MS), 1.0);
+        let r1 = release_gain(1.0, 15.0, FADE_RELEASE_MS);
+        let r2 = release_gain(1.0, 35.0, FADE_RELEASE_MS);
+        let r3 = release_gain(1.0, 55.0, FADE_RELEASE_MS);
+        assert!(r1 < 1.0 && r2 < r1 && r3 < r2 && r3 > 0.0);
+        assert_eq!(release_gain(1.0, FADE_RELEASE_MS, FADE_RELEASE_MS), 0.0);
+        assert_eq!(release_gain(0.5, 0.0, FADE_RELEASE_MS), 0.5);
+        assert_eq!(release_gain(0.5, FADE_RELEASE_MS, FADE_RELEASE_MS), 0.0);
+    }
+
+    /// Writes a minimal valid 16-bit mono 22050 Hz PCM WAV file of `secs` seconds.
+    fn write_test_wav(path: &Path, secs: u32) {
+        let sample_rate: u32 = 22_050;
+        let num_samples = sample_rate * secs;
+        let data_bytes = num_samples * 2;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+        buf.extend_from_slice(&2u16.to_le_bytes()); // block align
+        buf.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        buf.resize(44 + data_bytes as usize, 0);
+        std::fs::write(path, &buf).unwrap();
+    }
+
+    #[test]
+    fn audio_session_opens_seeks_and_shuts_down_without_crashing() {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+        unsafe { let _ = OleInitialize(None); }
+
+        let base = std::env::temp_dir().join(format!("rx-ql-audio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let wav = base.join("テスト音声.wav");
+        write_test_wav(&wav, 3);
+
+        let cls = crate::w("RxQlAudioTestHost");
+        let inst = unsafe { GetModuleHandleW(ptr::null()) };
+        unsafe {
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: inst,
+                lpszClassName: cls.as_ptr(),
+                ..std::mem::zeroed()
+            });
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(0, cls.as_ptr(), ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, ptr::null_mut(), inst, ptr::null())
+        };
+        assert!(!hwnd.is_null());
+
+        let mut sess = unsafe {
+            MediaSession::open(hwnd, &wav, false, RECT { left: 0, top: 0, right: 0, bottom: 0 }, 0.0, true)
+                .expect("MediaSession::open wav")
+        };
+        let handle = sess.handle();
+
+        // Pump messages until MFPlay delivers ItemCreated -> SetMediaItem -> ItemReady.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        while !sess.ready && Instant::now() < deadline {
+            while unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                if msg.hwnd == hwnd && msg.message == crate::wm::WM_QL_MEDIA {
+                    let ev = unsafe { *Box::from_raw(msg.wParam as *mut MediaEvent) };
+                    if ev.epoch == sess.epoch {
+                        match ev.kind {
+                            MediaEventKind::ItemCreated => {
+                                if let Some(item) = ev.item {
+                                    unsafe { handle.set_media_item(&item).unwrap() };
+                                }
+                            }
+                            MediaEventKind::ItemReady => {
+                                sess.ready = true;
+                                sess.duration_secs = unsafe { handle.start_ready(0.0, true) };
+                            }
+                            MediaEventKind::Error(code) => panic!("unexpected MFPlay error 0x{:08X}", code as u32),
+                            _ => {}
+                        }
+                    }
+                } else {
+                    unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert!(sess.ready, "audio session should become ready");
+        assert!(sess.duration_secs >= 2.5 && sess.duration_secs <= 3.5, "got duration {}", sess.duration_secs);
+
+        // Rapidly scrub across multiple positions including near end (0.0 -> 1.5 -> 2.99 -> 0.5).
+        for target in [0.0, 1.5, 2.99, 0.5, 2.2] {
+            assert!(unsafe { handle.seek_secs(target, sess.duration_secs) });
+        }
+        let (pos, _, _) = unsafe { handle.query_status(sess.duration_secs, true, false) };
+        assert!(pos >= 0.0 && pos <= sess.duration_secs);
+        unsafe { handle.toggle_play(true, false) };
+        unsafe { handle.set_volume(0.0) };
+
+        unsafe {
+            sess.shutdown();
+            DestroyWindow(hwnd);
+            OleUninitialize();
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

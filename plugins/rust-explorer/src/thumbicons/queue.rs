@@ -29,10 +29,11 @@ impl FlightTracker {
         Self { inner: Mutex::new(FlightState { next_token: 1, active: BTreeMap::new() }) }
     }
 
-    /// Prunes entries from older epochs/sizes, then claims `key` if not already in flight.
+    /// Prunes entries from older eras/epochs, then claims `key` if not already in flight.
+    /// Keeps distinct live `px` entries so dual-pane panes at different icon sizes do not evict each other.
     pub(super) fn claim(&'static self, key: FlightKey) -> Option<FlightGuard> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.active.retain(|k, _| k.era == key.era && k.epoch == key.epoch && k.px == key.px);
+        g.active.retain(|k, _| k.era == key.era && k.epoch == key.epoch);
         if g.active.contains_key(&key) { return None; }
         let token = g.next_token;
         g.next_token = g.next_token.wrapping_add(1).max(1);
@@ -47,9 +48,9 @@ impl FlightTracker {
     }
 
     /// Drops every active entry whose `(era, epoch, px)` is no longer current.
-    pub(super) fn retain_live(&self, era: u32, epoch: u32, px: i32) {
+    pub(super) fn retain_live(&self, era: u32, epoch: u32, is_live_px: impl Fn(i32) -> bool) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.active.retain(|k, _| k.era == era && k.epoch == epoch && k.px == px);
+        g.active.retain(|k, _| k.era == era && k.epoch == epoch && is_live_px(k.px));
     }
 
     /// Clears all active entries (cache invalidation or image-list reset).
@@ -107,14 +108,14 @@ impl Queue {
     }
 
     /// Returns the most recently queued live `Ask`, dropping any with stale `era`, `epoch`, or `px`.
-    pub(super) fn next(&self, now: impl Fn() -> u32, cur_epoch: impl Fn() -> u32, cur_px: impl Fn() -> i32) -> Ask {
+    pub(super) fn next(&self, now: impl Fn() -> u32, cur_epoch: impl Fn() -> u32, is_live_px: impl Fn(i32) -> bool) -> Ask {
         let mut asks = self.asks.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            let (era, epoch, px) = (now(), cur_epoch(), cur_px());
+            let (era, epoch) = (now(), cur_epoch());
             let mut keep = Vec::with_capacity(asks.len());
             let mut dropped = Vec::new();
             for a in asks.drain(..) {
-                if a.era() == era && a.epoch() == epoch && a.px() == px { keep.push(a); } else { dropped.push(a); }
+                if a.era() == era && a.epoch() == epoch && is_live_px(a.px()) { keep.push(a); } else { dropped.push(a); }
             }
             *asks = keep;
             let picked = asks.pop();
@@ -148,12 +149,12 @@ mod tests {
         let live_b = mk(2, 5, 96, 40);
         for a in [stale_era, stale_gen, stale_px, live_a, live_b] { q.push(a); }
 
-        let first = q.next(|| 2, || 5, || 96);
+        let first = q.next(|| 2, || 5, |px| px == 96);
         assert_eq!(first.sys(), 40);
         assert!(!TRACKER.is_active(FlightKey { era: 1, epoch: 5, px: 96, sys: 10 }));
         assert!(!TRACKER.is_active(FlightKey { era: 2, epoch: 4, px: 96, sys: 15 }));
         assert!(!TRACKER.is_active(FlightKey { era: 2, epoch: 5, px: 64, sys: 20 }));
-        let second = q.next(|| 2, || 5, || 96);
+        let second = q.next(|| 2, || 5, |px| px == 96);
         assert_eq!(second.sys(), 30);
         assert!(q.asks.lock().unwrap().is_empty());
         drop(first);
@@ -186,7 +187,7 @@ mod tests {
         let old_key = FlightKey { era: 1, epoch: 0, px: 64, sys: 9 };
         let new_key = FlightKey { era: 2, epoch: 0, px: 64, sys: 9 };
         let g1 = TRACKER.claim(old_key).expect("era 1 claimed");
-        TRACKER.retain_live(2, 0, 64);
+        TRACKER.retain_live(2, 0, |px| px == 64);
         assert!(!TRACKER.is_active(old_key));
         let g2 = TRACKER.claim(new_key).expect("era 2 can claim same sys immediately");
         drop(g1);

@@ -6,12 +6,13 @@
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
 
-/// One picture: its listing (`era`), cache generation (`cgen`), row, path, stamp `(time, size)`, and cache phase.
+/// One picture: its listing (`era`), cache generation (`cgen`), row, path, pixel edge (`px`), stamp `(time, size)`, and cache phase.
 pub(crate) struct Ask {
     pub era: u32,
     pub cgen: u32,
     pub row: usize,
     pub path: PathBuf,
+    pub px: i32,
     pub make: bool,
     pub time: u64,
     pub size: u64,
@@ -129,7 +130,7 @@ mod tests {
     use super::*;
 
     fn order(q: &Queue, n: usize) -> Vec<(usize, bool)> { (0..n).map(|_| { let a = q.next(|| 1); (a.row, a.make) }).collect() }
-    fn ask(row: usize, make: bool) -> Ask { Ask { era: 1, cgen: 1, row, path: PathBuf::new(), make, time: 0, size: 0 } }
+    fn ask(row: usize, make: bool) -> Ask { Ask { era: 1, cgen: 1, row, path: PathBuf::new(), px: 96, make, time: 0, size: 0 } }
 
     #[test]
     fn rows_on_screen_come_before_the_ones_scrolled_past() {

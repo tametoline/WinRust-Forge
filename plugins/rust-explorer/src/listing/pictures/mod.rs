@@ -11,7 +11,7 @@ use cache::{NegKey, ThumbKey, WarmThumbCache, dib_to_pixels, norm_path_key, vict
 pub(crate) use imagelist::{at_capacity, create_imagelist, destroy_imagelist, resize_imagelist, slot_budgets};
 use inbox::{ReadyKind, bump_cache_gen, carry, clear_wake_posted, delete_bmp, drain_clear_inbox, finish_slice, forget_negative_keys, has_pending_inbox, negative, pending_later, pop_ready, purge_stale_inbox, remember_no_thumb_checked, wake_ui};
 pub(crate) use inbox::{cache_gen, enqueue, enqueue_no_thumb, enqueue_retry, mark_pending_later, redraw_rows};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,8 @@ pub(crate) fn forget_paths(paths: &[PathBuf]) {
 }
 
 thread_local! {
-    static FREE: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) }; // places in the image list whose row is gone
+    /// Free slots per `HIMAGELIST` (`himl`/`ghiml`) whose owning row is gone (isolated per pane).
+    static FREE: RefCell<HashMap<isize, Vec<i32>>> = RefCell::new(HashMap::new());
     static WARM: RefCell<WarmThumbCache> = RefCell::new(WarmThumbCache::new(WARM_CACHE_BYTES));
     static WARM_QUEUE: RefCell<VecDeque<(u32, usize, ThumbKey)>> = const { RefCell::new(VecDeque::new()) };
 }
@@ -90,14 +91,18 @@ pub(crate) fn renumber() {
     thumbicons::on_renumber();
     rowicons::clear_waiters();
     forget_asked();
+    dual::reset_partner_in_flight();
     pending_later().lock().unwrap_or_else(|e| e.into_inner()).paths.clear();
 }
 
-/// The image lists were emptied or replaced: no row has a picture, and the waiting icons went with them.
-pub(crate) fn forget() {
-    FREE.take();
+/// Only the specified `himl`/`ghiml` were emptied or replaced: drop their free/placeholder slots without touching the opposite dual pane.
+pub(crate) fn forget_for(himl: isize, ghiml: isize) {
+    FREE.with_borrow_mut(|m| {
+        if himl != 0 { m.remove(&himl); }
+        if ghiml != 0 { m.remove(&ghiml); }
+    });
     discard_stale();
-    thumbicons::forget_slots();
+    thumbicons::forget_slots_for(himl, ghiml);
     ST.with_borrow_mut(|st| {
         let State { rows, hidden, .. } = st;
         rows.iter_mut().chain(hidden.iter_mut().flatten()).for_each(|r| r.thumb = -2);
@@ -110,8 +115,23 @@ pub(crate) fn keep(fresh: &mut [Row]) {
     release(ST.with_borrow(|st| carry(&st.rows, fresh)));
 }
 
-/// These places in the image list are free again.
-pub(crate) fn release(places: Vec<i32>) { FREE.with_borrow_mut(|f| f.extend(places)); }
+/// Carries matching unchanged thumbnail slots for a specific image list (used when refreshing the partner pane in-place).
+pub(crate) fn carry_for(himl: isize, shown: &[Row], fresh: &mut [Row]) {
+    release_for(himl, carry(shown, fresh));
+}
+
+/// These places in `himl` are free again.
+pub(crate) fn release_for(himl: isize, places: Vec<i32>) {
+    if himl == 0 || places.is_empty() { return; }
+    FREE.with_borrow_mut(|m| m.entry(himl).or_default().extend(places));
+}
+
+/// These places in the current pane's active image list are free again.
+pub(crate) fn release(places: Vec<i32>) {
+    if places.is_empty() { return; }
+    let himl = ST.with_borrow(|st| if st.grouped_icons { st.ghiml } else { st.himl });
+    release_for(himl, places);
+}
 
 /// Checks that `st.rows[row]` is still the exact pending (`thumb == -1`) file identified by `(path_key, time, size)`.
 fn row_matches_pending(st: &State, row: usize, path_key: &str, time: u64, size: u64) -> bool {
@@ -129,23 +149,27 @@ fn set_pending_state(era: u32, row: usize, path_key: &str, time: u64, size: u64,
     })
 }
 
-/// Reclaims a free slot or evicts the farthest offscreen real thumbnail slot so a placeholder can install without
-/// growing a capped image list past its slot budget (#3040).
-pub(crate) fn reclaim_slot_for_placeholder(grouped: bool, count: i32) -> Option<i32> {
-    if let Some(slot) = FREE.with_borrow_mut(|f| {
+/// Reclaims a free slot or evicts the farthest offscreen real thumbnail slot from `himl` so a placeholder can install
+/// without growing a capped image list past its slot budget (#3040).
+pub(crate) fn reclaim_slot_for_placeholder(himl: isize, grouped: bool, count: i32) -> Option<i32> {
+    if himl == 0 { return None; }
+    if let Some(slot) = FREE.with_borrow_mut(|m| {
+        let f = m.get_mut(&himl)?;
         while let Some(s) = f.pop() { if s >= 0 && s < count { return Some(s); } }
         None
     }) { return Some(slot); }
     let (view, near) = thumbq::THUMBS.view_snapshot();
-    ST.with_borrow_mut(|st| {
-        if st.grouped_icons != grouped { return None; }
-        let list = st.list;
-        let far = (0..st.rows.len()).filter(|&i| st.rows[i].thumb >= 0 && st.rows[i].thumb < count).max_by_key(|&i| {
-            if !near && !list.is_null() && put(list, LVM_ISITEMVISIBLE, i, 0) != 0 { 0 } else { thumbq::away_from(i, view) }
-        })?;
-        let dist = if !near && !list.is_null() && put(list, LVM_ISITEMVISIBLE, far, 0) != 0 { 0 } else { thumbq::away_from(far, view) };
-        (dist > 0).then(|| std::mem::replace(&mut st.rows[far].thumb, -2))
-    })
+    dual::with_pane_of_himl(himl, || {
+        ST.with_borrow_mut(|st| {
+            if st.grouped_icons != grouped { return None; }
+            let list = st.list;
+            let far = (0..st.rows.len()).filter(|&i| st.rows[i].thumb >= 0 && st.rows[i].thumb < count).max_by_key(|&i| {
+                if !near && !list.is_null() && put(list, LVM_ISITEMVISIBLE, i, 0) != 0 { 0 } else { thumbq::away_from(i, view) }
+            })?;
+            let dist = if !near && !list.is_null() && put(list, LVM_ISITEMVISIBLE, far, 0) != 0 { 0 } else { thumbq::away_from(far, view) };
+            (dist > 0).then(|| std::mem::replace(&mut st.rows[far].thumb, -2))
+        })
+    }).flatten()
 }
 
 /// Installs one padded bitmap `bmp` of edge `px` on row `row` of listing `era` after validating `(path_key, time, size)`.
@@ -163,7 +187,7 @@ unsafe fn install_bmp(h: HWND, era: u32, row: usize, path_key: &str, time: u64, 
     let pic = if grouped { sh::pad_group(bmp as _) as isize } else { bmp };
     if pic == 0 { return None; }
     let count = ImageList_GetImageCount(images as _) as usize;
-    let mut place = FREE.with_borrow_mut(Vec::pop);
+    let mut place = FREE.with_borrow_mut(|m| m.get_mut(&images).and_then(Vec::pop));
     if place.is_none() && at_capacity(images, count, px, grouped) {
         if snap.1 && thumbq::away_from(row, snap.0) > 0 && !list.is_null() && put(list, LVM_ISITEMVISIBLE, row, 0) != 0 {
             crate::handlers::look_at_row(h, row);
@@ -182,7 +206,7 @@ unsafe fn install_bmp(h: HWND, era: u32, row: usize, path_key: &str, time: u64, 
     }
     let slot = match place {
         Some(i) if ImageList_Replace(images as _, i, pic as _, ptr::null_mut()) != 0 => i,
-        Some(i) => { release(vec![i]); if grouped { DeleteObject(pic as _); } return None; }
+        Some(i) => { release_for(images, vec![i]); if grouped { DeleteObject(pic as _); } return None; }
         None => ImageList_Add(images as _, pic as _, ptr::null_mut()),
     };
     if grouped { DeleteObject(pic as _); }
@@ -191,32 +215,53 @@ unsafe fn install_bmp(h: HWND, era: u32, row: usize, path_key: &str, time: u64, 
         if !row_matches_pending(st, row, path_key, time, size) { return None; }
         Some(std::mem::replace(&mut st.rows[row].thumb, slot))
     });
-    let Some(old) = stored else { release(vec![slot]); return None; };
-    if old >= 0 { release(vec![old]); }
+    let Some(old) = stored else { release_for(images, vec![slot]); return None; };
+    if old >= 0 { release_for(images, vec![old]); }
     Some(row)
 }}
 
 /// `WM_THUMB` / `DRAIN_TIMER`: publishes warm-cached and newly extracted thumbnails under a strict per-item 6 ms budget
-/// and rejects stale cache generations before any cache insert or row mutation (#3040).
+/// for both active and dual-pane partner lists, rejecting stale cache generations before any cache insert or row mutation (#3040).
 pub(crate) unsafe fn drain(h: HWND) {
     let start = Instant::now();
     // Flush any pending WM_LOOK before reading view_snapshot so warm hits queued before WM_LOOK use the live viewport.
     unsafe { crate::handlers::look(h); }
     let mut snap = thumbq::THUMBS.view_snapshot();
     let cur_cgen = cache_gen();
-    let list = ST.with_borrow(|st| st.list);
-    let mut dirty = Vec::new();
+    let active_list = ST.with_borrow(|st| st.list);
+    let mut dirty_active = Vec::new();
+    let mut dirty_partner = Vec::new();
     let mut applied = 0usize;
+
+    let try_install = |era: u32, row: usize, pk: &str, time: u64, size: u64, px: i32, bmp: isize, snap: &mut ((usize, usize), bool), dirty_active: &mut Vec<usize>, dirty_partner: &mut Vec<usize>| -> bool {
+        if ST.with_borrow(|st| row_matches_pending(st, row, pk, time, size)) {
+            if bmp != 0 && let Some(r) = unsafe { install_bmp(h, era, row, pk, time, size, px, bmp, snap) } {
+                dirty_active.push(r);
+                return true;
+            }
+            set_pending_state(era, row, pk, time, size, -2);
+            return false;
+        }
+        if dual::is_visible() {
+            return dual::with_partner_in_st(|| {
+                if !ST.with_borrow(|st| row_matches_pending(st, row, pk, time, size)) { return false; }
+                if bmp != 0 && let Some(r) = unsafe { install_bmp(h, era, row, pk, time, size, px, bmp, snap) } {
+                    dirty_partner.push(r);
+                    return true;
+                }
+                set_pending_state(era, row, pk, time, size, -2);
+                false
+            }).unwrap_or(false);
+        }
+        false
+    };
 
     while applied < MAX_PER_SLICE && start.elapsed() < SLICE_BUDGET {
         let Some((era, row, key)) = WARM_QUEUE.with_borrow_mut(VecDeque::pop_front) else { break };
-        if !wm::LISTING.is_live(era) || key.px != thumb() { continue; }
+        if !wm::LISTING.is_live(era) || !dual::is_live_thumb_px(key.px) { continue; }
         let bmp = WARM.with_borrow(|w| w.get(&key).map(|p| unsafe { desk_icons::pixels_to_hbitmap(p, key.px) as isize })).unwrap_or(0);
-        if bmp != 0 && let Some(r) = unsafe { install_bmp(h, era, row, &key.path, key.time, key.size, key.px, bmp, &mut snap) } {
-            dirty.push(r);
+        if try_install(era, row, &key.path, key.time, key.size, key.px, bmp, &mut snap, &mut dirty_active, &mut dirty_partner) {
             applied += 1;
-        } else {
-            set_pending_state(era, row, &key.path, key.time, key.size, -2);
         }
         delete_bmp(bmp);
     }
@@ -230,27 +275,39 @@ pub(crate) unsafe fn drain(h: HWND) {
         let pk = norm_path_key(&it.path);
         match it.kind {
             ReadyKind::Bitmap { px, bmp, .. } => {
-                if let Some(r) = unsafe { install_bmp(h, it.era, it.row, &pk, it.time, it.size, px, bmp, &mut snap) } {
+                if try_install(it.era, it.row, &pk, it.time, it.size, px, bmp, &mut snap, &mut dirty_active, &mut dirty_partner) {
                     if let Some(pixels) = unsafe { dib_to_pixels(bmp, px) } {
                         WARM.with_borrow_mut(|w| w.insert(ThumbKey { path: pk, time: it.time, size: it.size, px }, pixels));
                     }
-                    dirty.push(r);
                     applied += 1;
-                } else {
-                    set_pending_state(it.era, it.row, &pk, it.time, it.size, -2);
                 }
                 delete_bmp(bmp);
             }
             ReadyKind::NoThumb { px } => {
                 remember_no_thumb_checked(it.cgen, &it.path, it.time, it.size, px);
-                set_pending_state(it.era, it.row, &pk, it.time, it.size, if px == thumb() { NO_THUMB } else { -2 });
+                if !set_pending_state(it.era, it.row, &pk, it.time, it.size, if px == thumb() { NO_THUMB } else { -2 }) && dual::is_visible() {
+                    let _ = dual::with_partner_in_st(|| {
+                        set_pending_state(it.era, it.row, &pk, it.time, it.size, if px == thumb() { NO_THUMB } else { -2 })
+                    });
+                }
                 applied += 1;
             }
             ReadyKind::Retry | ReadyKind::Overflow => {
-                let reset = set_pending_state(it.era, it.row, &pk, it.time, it.size, -2);
-                // Only backpressure gets an automatic repaint. Persistent Shell failures wait for a normal redraw.
-                if reset && matches!(it.kind, ReadyKind::Overflow) && !list.is_null() && put(list, LVM_ISITEMVISIBLE, it.row, 0) != 0 {
-                    dirty.push(it.row);
+                let is_overflow = matches!(it.kind, ReadyKind::Overflow);
+                if set_pending_state(it.era, it.row, &pk, it.time, it.size, -2) {
+                    // Only backpressure gets an automatic repaint. Persistent Shell failures wait for a normal redraw.
+                    if is_overflow && !active_list.is_null() && put(active_list, LVM_ISITEMVISIBLE, it.row, 0) != 0 {
+                        dirty_active.push(it.row);
+                    }
+                } else if dual::is_visible() {
+                    let _ = dual::with_partner_in_st(|| {
+                        let plist = ST.with_borrow(|st| st.list);
+                        if set_pending_state(it.era, it.row, &pk, it.time, it.size, -2)
+                            && is_overflow && !plist.is_null() && put(plist, LVM_ISITEMVISIBLE, it.row, 0) != 0
+                        {
+                            dirty_partner.push(it.row);
+                        }
+                    });
                 }
                 applied += 1;
             }
@@ -265,7 +322,10 @@ pub(crate) unsafe fn drain(h: HWND) {
         }
     } else if !h.is_null() { unsafe { KillTimer(h, DRAIN_TIMER); } }
 
-    unsafe { redraw_rows(list, &dirty); }
+    unsafe { redraw_rows(active_list, &dirty_active); }
+    if !dirty_partner.is_empty() && let Some((_, _, plist)) = dual::partner_lists() {
+        unsafe { redraw_rows(plist, &dirty_partner); }
+    }
 }
 
 /// WM_PICTURE: O(1) filter against `PENDING_LATER` so only files that actually returned `WTS_E_EXTRACTIONPENDING`
@@ -281,11 +341,12 @@ pub(crate) unsafe fn made_later(wp: WPARAM, lp: LPARAM) {
     };
     if !expected { return; }
     negative().lock().unwrap_or_else(|e| e.into_inner()).remove_path(&key);
-    let hit = ST.with_borrow(|st| if st.thumbs {
-        asked_row(&st.dir, &st.rows, &path).map(|i| (i, st.rows[i].time, st.rows[i].size))
+    let find_in_st = || ST.with_borrow(|st| if st.thumbs {
+        asked_row(&st.dir, &st.rows, &path).map(|i| (i, st.rows[i].time, st.rows[i].size, thumb()))
     } else { None });
-    if let Some((row, time, size)) = hit {
-        thumbq::THUMBS.push(thumbq::Ask { era, cgen: cache_gen(), row, path, make: false, time, size }, || wm::LISTING.current());
+    let hit = find_in_st().or_else(|| dual::is_visible().then(|| dual::with_partner_in_st(find_in_st).flatten()).flatten());
+    if let Some((row, time, size, px)) = hit {
+        thumbq::THUMBS.push(thumbq::Ask { era, cgen: cache_gen(), row, path, px, make: false, time, size }, || wm::LISTING.current());
     }
 }
 

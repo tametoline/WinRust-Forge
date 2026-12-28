@@ -146,7 +146,7 @@ pub(super) fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTim
         if !same { unsafe { gdrive::stop_sync_timer(h); } }
     }
     ABSORB_POLLS.set(0);
-    if !desk() { unsafe { SetWindowTextW(h, w(&address_text(&dir)).as_ptr()) }; }
+    if !desk() { unsafe { SetWindowTextW(h, w(&window_title(&dir)).as_ptr()) }; }
     // Capture grouped icon scroll origin BEFORE list_view/LVM_SETVIEW can reset it (#3611).
     let keep_group_y = if !desk() && same && grouped_icons && old_active == ST.with_borrow(|st| st.glist) {
         let mut p = POINT { x: 0, y: 0 };
@@ -195,7 +195,12 @@ pub(super) fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTim
     unsafe { SetWindowTextW(edit, w(&address_text(&dir)).as_ptr()) };
     notify_shell_if_needed(network_refresh, &dir, || shellwin::navigated(h as isize, &dir));
     if !desk() {
-        if !(thumbs && pc_page) { unsafe { ui::drive_tiles::leave(glist) }; }
+        if !(thumbs && pc_page) {
+            unsafe {
+                ui::drive_tiles::leave(glist);
+                ui::drive_tiles::leave(main_list);
+            }
+        }
         list_view(list, pc_page);
         if !thumbs { unsafe { ui::measure_columns(main_list, same) }; }
         ui::place_edit(tab);

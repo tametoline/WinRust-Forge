@@ -69,7 +69,7 @@ fn unregister(id: u64) -> Option<Pending> {
 }
 
 /// Runs a Shell copy/move (`sh::fileop`) on a background STA worker thread.
-/// Flat regular-file copy conflicts are prompted first (matching `copy_conflicts`); folder merges,
+/// Flat regular-file copy conflicts are prompted first (Replace / Keep both with numbering / Skip); folder merges,
 /// UAC elevation, portable transfers, and multi-GB copies execute off the UI thread.
 pub(crate) fn start_fileop(
     h: HWND,
@@ -80,27 +80,47 @@ pub(crate) fn start_fileop(
     after: AfterTransfer,
     async_drop: Option<u64>,
 ) -> bool {
-    let clash = dir.starts_with(sh::PORTABLE) || jobs::clashes(&paths, &dir);
-    let paths = if !cut && clash && dir.is_absolute() {
-        if let Some(taken) = copy_conflicts::local(&paths, &dir) {
-            match copy_conflicts::prompt(h, &paths, &dir, &taken) {
-                Ok(Some(keep)) if !keep.is_empty() => keep.into_iter().map(|i| paths[i].clone()).collect(),
-                Ok(_) => { sh::end_async_drop(async_drop, false); return false; }
+    let prompt_same_folder = !matches!(after, AfterTransfer::Paste);
+    let clash = dir.starts_with(sh::PORTABLE)
+        || jobs::clashes(&paths, &dir)
+        || (prompt_same_folder && !cut && jobs::has_self_clash(&paths, &dir));
+    let copy_plan = if !cut && clash && dir.is_absolute() {
+        if let Some(taken) = copy_conflicts::local_with_self(&paths, &dir, prompt_same_folder) {
+            match copy_conflicts::prompt_plan(h, &paths, &dir, &taken) {
+                Ok(Some(items)) if !items.is_empty() => Some(items),
+                Ok(Some(_)) => { sh::end_async_drop(async_drop, true); return true; }
+                Ok(None) => { sh::end_async_drop(async_drop, false); return false; }
                 Err(e) => { warn(h, &e); sh::end_async_drop(async_drop, false); return false; }
             }
         } else {
-            paths // a mixed tree or unknown metadata: keep Windows' original conflict/recovery UI
+            None // a mixed tree or unknown metadata: keep Windows' original conflict/recovery UI
         }
     } else {
-        paths
+        None
     };
-    let plan = undo::paste_plan(&paths, &dir, clash);
+    let undo_plan = match &copy_plan {
+        Some(items) if !items.iter().any(|x| x.replace) => items
+            .iter()
+            .filter_map(|x| {
+                let dst = match &x.rename_to {
+                    Some(name) => dir.join(name),
+                    None => dir.join(x.source.file_name()?),
+                };
+                Some((x.source.clone(), dst))
+            })
+            .collect(),
+        Some(_) => Vec::new(),
+        None => undo::paste_plan(&paths, &dir, clash),
+    };
     let pidls = sh::marshal_portable(&paths, &dir);
     let id = register(clipboard, after, async_drop);
     let hw = h as isize;
     let op = if cut { sh::Op::Move } else { sh::Op::Copy };
     let spawned = std::thread::Builder::new().name("shell-transfer".into()).spawn(move || {
-        let done = run_fileop_worker(id, hw, op, cut, &paths, &dir, plan, pidls);
+        let done = match copy_plan {
+            Some(items) => run_copy_plan_worker(id, hw, &items, &dir, undo_plan),
+            None => run_fileop_worker(id, hw, op, cut, &paths, &dir, undo_plan, pidls),
+        };
         let _ = wm::SHELL_TRANSFER.post(hw, done);
     });
     if let Err(e) = spawned {
@@ -116,6 +136,24 @@ fn outcome_error(outcome: &sh::Outcome) -> Option<String> {
         sh::Outcome::Failed(e) => Some(e.clone()),
         sh::Outcome::Done | sh::Outcome::Cancelled => None,
     }
+}
+
+fn run_copy_plan_worker(
+    id: u64,
+    hw: isize,
+    items: &[copy_conflicts::CopyPlanItem],
+    dir: &PathBuf,
+    plan: Vec<(PathBuf, PathBuf)>,
+) -> ShellTransferDone {
+    use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+    if let Err(e) = unsafe { OleInitialize(None) } {
+        return ShellTransferDone { id, done: false, undo: None, invalidate_undo: false, error: Some(e.to_string()) };
+    }
+    let tracker = undo::copies::Tracker::default();
+    let outcome = sh::tracked_copy_plan(hw as _, items, dir, (!plan.is_empty()).then_some(&tracker));
+    unsafe { OleUninitialize() };
+    let (done, undo, invalidate_undo) = undo::classify_shell_outcome(&outcome, false, items.len(), plan, &tracker);
+    ShellTransferDone { id, done, undo, invalidate_undo, error: outcome_error(&outcome) }
 }
 
 fn run_fileop_worker(
@@ -337,5 +375,44 @@ mod tests {
         assert_eq!(outcome_error(&sh::Outcome::Failed("boom".into())), Some("boom".into()));
         assert_eq!(outcome_error(&sh::Outcome::Done), None);
         assert_eq!(outcome_error(&sh::Outcome::Cancelled), None);
+    }
+
+    #[test]
+    fn copy_plan_worker_executes_replace_and_numbered_keep_both() {
+        let base = std::env::temp_dir().join(format!("rx-copy-plan-worker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (src_dir, dst_dir) = (base.join("src"), base.join("dst"));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_a = src_dir.join("a.png");
+        let src_b = src_dir.join("b.png");
+        std::fs::write(&src_a, b"new-a").unwrap();
+        std::fs::write(&src_b, b"new-b").unwrap();
+        std::fs::write(dst_dir.join("a.png"), b"old-a").unwrap();
+        std::fs::write(dst_dir.join("b.png"), b"old-b").unwrap();
+
+        // 1. Replace a.png silently (no confirmation block) and KeepBoth b.png -> b (2).png.
+        let items = vec![
+            copy_conflicts::CopyPlanItem { source: src_a.clone(), rename_to: None, replace: true },
+            copy_conflicts::CopyPlanItem { source: src_b.clone(), rename_to: Some("b (2).png".into()), replace: false },
+        ];
+        let done = run_copy_plan_worker(1, 0, &items, &dst_dir, Vec::new());
+        assert!(done.done, "copy plan must complete: {:?}", done.error);
+        assert_eq!(std::fs::read(dst_dir.join("a.png")).unwrap(), b"new-a");
+        assert_eq!(std::fs::read(dst_dir.join("b.png")).unwrap(), b"old-b");
+        assert_eq!(std::fs::read(dst_dir.join("b (2).png")).unwrap(), b"new-b");
+
+        // 2. Numbered copy-only plan also produces a valid undo record.
+        let keep_only = vec![
+            copy_conflicts::CopyPlanItem { source: src_b.clone(), rename_to: Some("b (3).png".into()), replace: false },
+        ];
+        let undo_plan = vec![(src_b.clone(), dst_dir.join("b (3).png"))];
+        let done2 = run_copy_plan_worker(2, 0, &keep_only, &dst_dir, undo_plan);
+        assert!(done2.done, "numbered copy must complete: {:?}", done2.error);
+        assert!(done2.undo.is_some(), "non-replacing numbered copy should be undoable");
+        assert_eq!(std::fs::read(dst_dir.join("b (3).png")).unwrap(), b"new-b");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

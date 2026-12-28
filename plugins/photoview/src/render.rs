@@ -1,6 +1,6 @@
 use crate::{
     APP, App, BG, FULL_SCALE_MAX_PIXELS, HQ_DELAY_MS, SCALE_GEN, TIMER_HQ, WM_SCALED,
-    anim::MOVING, buttons, cache, decode, view, wide,
+    anim::MOVING, cache, chrome, decode, full, view, wide,
 };
 use std::{
     ptr::null_mut,
@@ -240,56 +240,71 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         DeleteObject(b as _);
         let mut start_hq: Option<(Arc<decode::Img>, cache::ScaleKey)> = None;
         let mut arm_timer = false;
+        let fs = full::on();
         APP.with_borrow_mut(|a| {
-            if let Some((z, x, y)) = view(a, cw as f64, ch as f64) {
-                let Some(i) = a.img.clone() else { return };
-                if z < 1.0 {
-                    let Some((key, r, is_full)) = wanted_scale(a, cw, ch) else { return };
-                    if let Some(p) = a.small.get(key) {
-                        if is_full {
-                            if let Some(fr) = clip_blit(cw, ch, key.dst_w, key.dst_h, x, y, 1.0, 1.0) {
-                                blit_dib(mem, key.dst_w, key.dst_h, p, fr.dst_x, fr.dst_y, fr.dst_w, fr.dst_h, fr.src_x, fr.src_y, fr.src_w, fr.src_h);
-                            }
-                        } else {
-                            blit_dib(mem, key.dst_w, key.dst_h, p, r.dst_x, r.dst_y, r.dst_w, r.dst_h, 0, 0, key.dst_w, key.dst_h);
-                        }
+            let vp = chrome::viewport_rect(cw, ch, a.dpi.max(96), a.edit.is_some(), fs, a.info_open);
+            let vw = (vp.right - vp.left).max(0);
+            let vh = (vp.bottom - vp.top).max(0);
+            if vw > 0 && vh > 0 {
+                let saved = SaveDC(mem);
+                IntersectClipRect(mem, vp.left, vp.top, vp.right, vp.bottom);
+                if let Some((z, lx, ly)) = view(a, vw as f64, vh as f64) {
+                    let Some(i) = a.img.clone() else {
+                        RestoreDC(mem, saved);
                         return;
-                    }
-                    // Instant preview while WIC refines off the UI thread.
-                    if r.src_w >= 32768 || r.src_h >= 32768 || r.dst_w >= 32768 || r.dst_h >= 32768 {
-                        nearest_sample(&i.bgra, i.w, r.src_x, r.src_y, r.src_w, r.src_h, r.dst_w, r.dst_h, &mut a.scratch);
-                        blit_dib(mem, r.dst_w, r.dst_h, &a.scratch, r.dst_x, r.dst_y, r.dst_w, r.dst_h, 0, 0, r.dst_w, r.dst_h);
-                    } else if i.w > r.src_w * 2 {
-                        decode::crop_bgra(&i.bgra, i.w, r.src_x, r.src_y, r.src_w, r.src_h, &mut a.scratch);
-                        blit_dib(mem, r.src_w, r.src_h, &a.scratch, r.dst_x, r.dst_y, r.dst_w, r.dst_h, 0, 0, r.src_w, r.src_h);
-                    } else {
-                        blit_dib(mem, i.w, i.h, &i.bgra, r.dst_x, r.dst_y, r.dst_w, r.dst_h, r.src_x, r.src_y, r.src_w, r.src_h);
-                    }
-                    if a.pending_scale != Some(key) && !MOVING.load(Relaxed) {
-                        if a.immediate_hq {
-                            a.immediate_hq = false;
-                            a.pending_scale = Some(key);
-                            start_hq = Some((i, key));
+                    };
+                    if z < 1.0 {
+                        let Some((key, r, is_full)) = wanted_scale(a, vw, vh) else {
+                            RestoreDC(mem, saved);
+                            return;
+                        };
+                        if let Some(p) = a.small.get(key) {
+                            if is_full {
+                                if let Some(fr) = clip_blit(vw, vh, key.dst_w, key.dst_h, lx, ly, 1.0, 1.0) {
+                                    blit_dib(mem, key.dst_w, key.dst_h, p, vp.left + fr.dst_x, vp.top + fr.dst_y, fr.dst_w, fr.dst_h, fr.src_x, fr.src_y, fr.src_w, fr.src_h);
+                                }
+                            } else {
+                                blit_dib(mem, key.dst_w, key.dst_h, p, vp.left + r.dst_x, vp.top + r.dst_y, r.dst_w, r.dst_h, 0, 0, key.dst_w, key.dst_h);
+                            }
+                            RestoreDC(mem, saved);
+                            return;
+                        }
+                        if r.src_w >= 32768 || r.src_h >= 32768 || r.dst_w >= 32768 || r.dst_h >= 32768 {
+                            nearest_sample(&i.bgra, i.w, r.src_x, r.src_y, r.src_w, r.src_h, r.dst_w, r.dst_h, &mut a.scratch);
+                            blit_dib(mem, r.dst_w, r.dst_h, &a.scratch, vp.left + r.dst_x, vp.top + r.dst_y, r.dst_w, r.dst_h, 0, 0, r.dst_w, r.dst_h);
+                        } else if i.w > r.src_w * 2 {
+                            decode::crop_bgra(&i.bgra, i.w, r.src_x, r.src_y, r.src_w, r.src_h, &mut a.scratch);
+                            blit_dib(mem, r.src_w, r.src_h, &a.scratch, vp.left + r.dst_x, vp.top + r.dst_y, r.dst_w, r.dst_h, 0, 0, r.src_w, r.src_h);
                         } else {
-                            arm_timer = true;
+                            blit_dib(mem, i.w, i.h, &i.bgra, vp.left + r.dst_x, vp.top + r.dst_y, r.dst_w, r.dst_h, r.src_x, r.src_y, r.src_w, r.src_h);
+                        }
+                        if a.pending_scale != Some(key) && !MOVING.load(Relaxed) {
+                            if a.immediate_hq {
+                                a.immediate_hq = false;
+                                a.pending_scale = Some(key);
+                                start_hq = Some((i, key));
+                            } else {
+                                arm_timer = true;
+                            }
+                        }
+                    } else if let Some(r) = clip_blit(vw, vh, i.w, i.h, lx, ly, z, z) {
+                        if i.w > r.src_w * 2 {
+                            decode::crop_bgra(&i.bgra, i.w, r.src_x, r.src_y, r.src_w, r.src_h, &mut a.scratch);
+                            blit_dib(mem, r.src_w, r.src_h, &a.scratch, vp.left + r.dst_x, vp.top + r.dst_y, r.dst_w, r.dst_h, 0, 0, r.src_w, r.src_h);
+                        } else {
+                            blit_dib(mem, i.w, i.h, &i.bgra, vp.left + r.dst_x, vp.top + r.dst_y, r.dst_w, r.dst_h, r.src_x, r.src_y, r.src_w, r.src_h);
                         }
                     }
-                } else if let Some(r) = clip_blit(cw, ch, i.w, i.h, x, y, z, z) {
-                    if i.w > r.src_w * 2 {
-                        decode::crop_bgra(&i.bgra, i.w, r.src_x, r.src_y, r.src_w, r.src_h, &mut a.scratch);
-                        blit_dib(mem, r.src_w, r.src_h, &a.scratch, r.dst_x, r.dst_y, r.dst_w, r.dst_h, 0, 0, r.src_w, r.src_h);
-                    } else {
-                        blit_dib(mem, i.w, i.h, &i.bgra, r.dst_x, r.dst_y, r.dst_w, r.dst_h, r.src_x, r.src_y, r.src_w, r.src_h);
-                    }
+                } else {
+                    let old = SelectObject(mem, a.font as _);
+                    SetBkMode(mem, TRANSPARENT as _);
+                    SetTextColor(mem, 0x93_8e_8e);
+                    let mut r = vp;
+                    let t = wide(if a.files.is_empty() { winrust_common::t!("Откройте фото этой программой или перетащите его сюда", "Open a picture with this program, or drop one here", ar: "افتح صورة بهذا البرنامج، أو أفلت واحدة هنا", ja: "このプログラムで画像を開くか、ここにドロップしてください", pt: "Abra uma imagem com este programa ou solte uma aqui", zh: "用它打开一张图片，或把图片拖到这里", es: "Abre una imagen con este programa o suéltala aquí", de: "Öffnen Sie ein Bild mit diesem Programm oder ziehen Sie eines hierher", fr: "Ouvrez une image avec ce programme ou déposez-la ici", tr: "Bu programla bir resim aç veya buraya sürükle", tw: "使用此程式開啟圖片，或將圖片拖曳至此", uk: "Відкрийте фото цією програмою або перетягніть його сюди", pl: "Otwórz obraz w tym programie lub upuść go tutaj") } else { &a.note });
+                    DrawTextW(mem, t.as_ptr(), -1, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    SelectObject(mem, old);
                 }
-            } else {
-                let old = SelectObject(mem, a.font as _);
-                SetBkMode(mem, TRANSPARENT as _);
-                SetTextColor(mem, 0x93_8e_8e);
-                let mut r = rc;
-                let t = wide(if a.files.is_empty() { winrust_common::t!("Откройте фото этой программой или перетащите его сюда", "Open a picture with this program, or drop one here", ar: "افتح صورة بهذا البرنامج، أو أفلت واحدة هنا", ja: "このプログラムで画像を開くか、ここにドロップしてください", pt: "Abra uma imagem com este programa ou solte uma aqui", zh: "用它打开一张图片，或把图片拖到这里", es: "Abre una imagen con este programa o suéltala aquí", de: "Öffnen Sie ein Bild mit diesem Programm oder ziehen Sie eines hierher", fr: "Ouvrez une image avec ce programme ou déposez-la ici", tr: "Bu programla bir resim aç veya buraya sürükle", tw: "使用此程式開啟圖片，或將圖片拖曳至此", uk: "Відкрийте фото цією програмою або перетягніть його сюди", pl: "Otwórz obraz w tym programie lub upuść go tutaj") } else { &a.note });
-                DrawTextW(mem, t.as_ptr(), -1, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                SelectObject(mem, old); // the DC is kept, the font changes with the DPI
+                RestoreDC(mem, saved);
             }
         });
         if let Some((img, key)) = start_hq {
@@ -297,7 +312,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         } else if arm_timer {
             SetTimer(hwnd, TIMER_HQ, HQ_DELAY_MS, None);
         }
-        buttons::draw(mem, cw, ch);
+        chrome::draw(hwnd, mem, cw, ch, fs);
         FRAME.with(|f| f.show(dc, &rc));
         EndPaint(hwnd, &ps);
     }

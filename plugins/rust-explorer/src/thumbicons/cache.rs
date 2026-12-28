@@ -4,16 +4,16 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Bounded FIFO/byte-budget cache of scaled premultiplied `px x px` icon pixels.
+/// Keyed by `(sys, px)` so dual-pane splits with different icon sizes coexist without thrashing.
 pub(super) struct PixelCache {
-    px: i32,
-    map: HashMap<i32, Box<[u32]>>,
-    order: VecDeque<i32>,
+    map: HashMap<(i32, i32), Box<[u32]>>,
+    order: VecDeque<(i32, i32)>,
     bytes: usize,
 }
 
 impl PixelCache {
     pub(super) fn new() -> Self {
-        Self { px: 0, map: HashMap::new(), order: VecDeque::new(), bytes: 0 }
+        Self { map: HashMap::new(), order: VecDeque::new(), bytes: 0 }
     }
 
     pub(super) fn clear(&mut self) {
@@ -22,28 +22,34 @@ impl PixelCache {
         self.bytes = 0;
     }
 
-    pub(super) fn sync_px(&mut self, px: i32) {
-        if self.px != px {
-            self.clear();
-            self.px = px;
+    /// Drops cached icons whose pixel size is no longer live in any active pane.
+    pub(super) fn retain_px(&mut self, keep: impl Fn(i32) -> bool) {
+        let mut next_order = VecDeque::with_capacity(self.order.len());
+        while let Some(key) = self.order.pop_front() {
+            if keep(key.1) {
+                next_order.push_back(key);
+            } else if let Some(old) = self.map.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(old.len().saturating_mul(4));
+            }
         }
+        self.order = next_order;
     }
 
     pub(super) fn contains(&self, sys: i32, px: i32) -> bool {
-        self.px == px && self.map.contains_key(&sys)
+        self.map.contains_key(&(sys, px))
     }
 
     pub(super) fn get(&self, sys: i32, px: i32) -> Option<&[u32]> {
-        (self.px == px).then(|| self.map.get(&sys).map(Box::as_ref)).flatten()
+        self.map.get(&(sys, px)).map(Box::as_ref)
     }
 
     pub(super) fn insert(&mut self, sys: i32, px: i32, buf: Box<[u32]>, cap: usize) {
-        self.sync_px(px);
         let add = buf.len().saturating_mul(4);
         if add == 0 || add > cap { return; }
-        if let Some(old) = self.map.remove(&sys) {
+        let key = (sys, px);
+        if let Some(old) = self.map.remove(&key) {
             self.bytes = self.bytes.saturating_sub(old.len().saturating_mul(4));
-            if let Some(pos) = self.order.iter().position(|&k| k == sys) { self.order.remove(pos); }
+            if let Some(pos) = self.order.iter().position(|&k| k == key) { self.order.remove(pos); }
         }
         while self.bytes + add > cap {
             let Some(evict) = self.order.pop_front() else { break };
@@ -52,8 +58,8 @@ impl PixelCache {
             }
         }
         self.bytes += add;
-        self.map.insert(sys, buf);
-        self.order.push_back(sys);
+        self.map.insert(key, buf);
+        self.order.push_back(key);
     }
 }
 
@@ -123,30 +129,31 @@ impl ImageListSlots {
         }
         (None, false)
     }
-
-    pub(super) fn clear_all(&mut self) {
-        self.map.clear();
-        self.order.clear();
-        self.free.clear();
-    }
 }
 
-/// Deduplicated FIFO queue of `(grouped, sys)` pixel-cache hits waiting for paced UI-thread `ImageList_Add`.
+/// Deduplicated FIFO queue of `(himl, grouped, px, sys)` pixel-cache hits waiting for paced UI-thread `ImageList_Add`.
 #[derive(Default)]
 pub(super) struct PublishQueue {
-    queue: VecDeque<(bool, i32)>,
-    set: HashSet<(bool, i32)>,
+    queue: VecDeque<(isize, bool, i32, i32)>,
+    set: HashSet<(isize, bool, i32, i32)>,
 }
 
 impl PublishQueue {
-    pub(super) fn push(&mut self, grouped: bool, sys: i32) -> bool {
-        if self.set.insert((grouped, sys)) { self.queue.push_back((grouped, sys)); true } else { false }
+    pub(super) fn push(&mut self, himl: isize, grouped: bool, px: i32, sys: i32) -> bool {
+        let item = (himl, grouped, px, sys);
+        if self.set.insert(item) { self.queue.push_back(item); true } else { false }
     }
 
-    pub(super) fn pop(&mut self) -> Option<(bool, i32)> {
+    pub(super) fn pop(&mut self) -> Option<(isize, bool, i32, i32)> {
         let item = self.queue.pop_front()?;
         self.set.remove(&item);
         Some(item)
+    }
+
+    pub(super) fn remove_himl(&mut self, himl: isize) {
+        if himl == 0 { return; }
+        self.queue.retain(|&(h, ..)| h != himl);
+        self.set.retain(|&(h, ..)| h != himl);
     }
 
     pub(super) fn is_empty(&self) -> bool { self.queue.is_empty() }
@@ -162,7 +169,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pixel_cache_evicts_oldest_within_byte_budget_and_resets_on_size_change() {
+    fn pixel_cache_evicts_oldest_within_byte_budget_and_prunes_dead_sizes() {
         let mut c = PixelCache::new();
         let make = |v: u32| vec![v; 16].into_boxed_slice(); // 64 bytes each
         c.insert(1, 4, make(1), 128);
@@ -173,8 +180,14 @@ mod tests {
         assert!(c.get(1, 4).is_none(), "oldest entry should be evicted");
         assert_eq!(c.get(2, 4).unwrap()[0], 2);
         assert_eq!(c.get(3, 4).unwrap()[0], 3);
+        // Different sizes coexist within budget (dual-pane with distinct zoom levels), evicting oldest only.
         c.insert(4, 8, make(4), 128);
-        assert!(c.get(2, 4).is_none() && c.get(3, 4).is_none(), "size change drops old size");
+        assert!(c.get(2, 4).is_none());
+        assert_eq!(c.get(3, 4).unwrap()[0], 3);
+        assert_eq!(c.get(4, 8).unwrap()[0], 4);
+        // Explicit size pruning drops inactive sizes cleanly.
+        c.retain_px(|px| px == 8);
+        assert!(c.get(3, 4).is_none());
         assert_eq!(c.get(4, 8).unwrap()[0], 4);
     }
 

@@ -259,8 +259,7 @@ pub(crate) unsafe fn paint_chrome(hwnd: HWND) {
             }
         }
         if text_r.right > text_r.left {
-            let txt_mix = if in_split || is_pinned { ta.max(th).max(0.55) } else { ta.max(th) };
-            text(dc, &labels[i], text_r, mix(pal().dim, pal().text, txt_mix), DT_LEFT);
+            text(dc, &labels[i], text_r, pal().text, DT_LEFT);
         }
         if !is_pinned && live_drag.is_none() && close.right > 0 && (on || th > 0.05) {
             glow(dc, CLOSE + i as i32, close, mix(pal().bg, pal().active, ta), pal().hover, sc(6), hot == CLOSE + i as i32);
@@ -277,6 +276,26 @@ pub(crate) unsafe fn paint_chrome(hwnd: HWND) {
             fill(dc, bar, pal().accent, sc(2));
         }
     }
+    // Edge-style vertical hairline separators between adjacent inactive, non-hovered tabs
+    // (and after the last inactive tab before '+') so tab boundaries stay clear at a glance.
+    if live_drag.is_none() {
+        let sep_col = mix(pal().bg, pal().text, 0.38);
+        let sep_w = sc(1).max(1);
+        let pinned_sep_pair = (pinned_n > 0 && pinned_n < l.tabs.len()).then_some((pinned_n - 1, pinned_n));
+        let is_tab_idle = |idx: usize| -> bool {
+            idx != active
+                && hot != TAB + idx as i32
+                && hot != CLOSE + idx as i32
+                && drop_hot != Some(idx)
+                && !(split_capsule_visible && split.is_some_and(|sp| sp.contains(idx)))
+        };
+        let sep_top = |r: RECT| r.top + sc(7);
+        let sep_bot = |r: RECT| (r.bottom - sc(7)).max(r.top + sc(7) + 1);
+        for (sx, top, bot) in inactive_tab_dividers(&anim_tabs, l.plus, is_tab_idle, pinned_sep_pair) {
+            let t_rect = rc(0, top, 0, bot);
+            fill_rect_solid(dc, &rc(sx, sep_top(t_rect), sx + sep_w, sep_bot(t_rect)), sep_col);
+        }
+    }
     // Crisp subtle separator between the pinned tab block and regular tabs
     if pinned_n > 0
         && pinned_n < l.tabs.len()
@@ -286,7 +305,7 @@ pub(crate) unsafe fn paint_chrome(hwnd: HWND) {
         && ru.left > lp.right
     {
         let sx = (lp.right + ru.left) / 2;
-        fill_rect_solid(dc, &rc(sx, lp.top + sc(6), sx + sc(1).max(1), lp.bottom - sc(6)), pal().line);
+        fill_rect_solid(dc, &rc(sx, lp.top + sc(6), sx + sc(1).max(1), lp.bottom - sc(6)), mix(pal().bg, pal().text, 0.38));
     }
     // Crisp seam divider between the two joined halves of a split tab pair
     if split_capsule_visible
@@ -300,10 +319,12 @@ pub(crate) unsafe fn paint_chrome(hwnd: HWND) {
         let seam_col = if sp.contains(active) { pal().accent } else { pal().line };
         fill_rect_solid(dc, &rc(seam_x, tl.top + sc(5), seam_x + sc(1).max(1), tl.bottom - sc(5)), seam_col);
     }
-    // Remote drag-drop halo (when dragging a tab from another explorer window into this one)
-    if let Some(slot) = REMOTE_HOVER.get() {
+    // Remote tab-drag or OLE folder-drop insertion indicator between tabs
+    if let Some(slot) = REMOTE_HOVER.get().or_else(|| TAB_DROP_SLOT.get()) {
         let gx = tab_gap_x(&l.tabs, slot, sc(12), sc(2));
         fill(dc, rc(gx - sc(5), sc(12), gx + sc(5), sc(32)), mix(pal().bg, pal().accent, 0.28), sc(5));
+        let bar_w = sc(2).max(2);
+        fill(dc, rc(gx - bar_w / 2, sc(10), gx - bar_w / 2 + bar_w, sc(34)), pal().accent, sc(2));
     }
     // Pass 2: Draw the lifted dragged tab smoothly on top, following the cursor 1:1 with exact grab offset
     if let Some(d) = live_drag
@@ -336,10 +357,10 @@ pub(crate) unsafe fn paint_chrome(hwnd: HWND) {
             let lr = rc(g.left + sc(8), g.top, (mid - sc(6)).max(g.left + sc(8)), g.bottom);
             let rr = rc((mid + sc(7)).min(g.right - sc(6)), g.top, (g.right - sc(6)).max(mid + sc(7)), g.bottom);
             if lr.right > lr.left {
-                text(dc, left_lbl, lr, if dragged_left { pal().text } else { mix(pal().dim, pal().text, 0.75) }, DT_LEFT);
+                text(dc, left_lbl, lr, pal().text, DT_LEFT);
             }
             if rr.right > rr.left {
-                text(dc, right_lbl, rr, if !dragged_left { pal().text } else { mix(pal().dim, pal().text, 0.75) }, DT_LEFT);
+                text(dc, right_lbl, rr, pal().text, DT_LEFT);
             }
         } else {
             let rim = mix(pal().line, pal().accent, 0.55);
@@ -375,8 +396,14 @@ pub(crate) unsafe fn paint_chrome(hwnd: HWND) {
         text(dc, g, r, if enabled { mix(pal().dim, pal().text, if hot == k { 1.0 } else { 0.4 }) } else { off() }, DT_CENTER);
     }
     if l.plus.right > l.plus.left {
-        glow(dc, PLUS, l.plus, pal().bg, pal().hover, sc(6), hot == PLUS);
-        text(dc, "\u{E710}", l.plus, pal().dim, DT_CENTER);
+        if TAB_DROP_PLUS.get() {
+            fill(dc, l.plus, pal().accent, sc(6));
+            fill(dc, rc(l.plus.left + 1, l.plus.top + 1, l.plus.right - 1, l.plus.bottom - 1), mix(pal().bg, pal().accent, 0.30), sc(5));
+            text(dc, "\u{E710}", l.plus, pal().text, DT_CENTER);
+        } else {
+            glow(dc, PLUS, l.plus, pal().bg, pal().hover, sc(6), hot == PLUS);
+            text(dc, "\u{E710}", l.plus, pal().dim, DT_CENTER);
+        }
     }
 
     // integrated window caption buttons (Minimize, Maximize/Restore, Close)
@@ -538,4 +565,63 @@ pub(crate) unsafe fn paint_chrome(hwnd: HWND) {
     SelectObject(dc, of);
     if BUSY.get() { winrust_common::frames::next(hwnd, 4); } else { KillTimer(hwnd, 4); }
     EndPaint(hwnd, &ps);
+}
+
+/// Computes `(x, top, bottom)` for Edge-style vertical hairline dividers between consecutive visible
+/// inactive tabs (and between the last visible inactive tab and the `+` button).
+pub(super) fn inactive_tab_dividers(
+    tabs: &[RECT],
+    plus: RECT,
+    is_idle: impl Fn(usize) -> bool,
+    skip_pair: Option<(usize, usize)>,
+) -> Vec<(i32, i32, i32)> {
+    let visible: Vec<(usize, RECT)> = tabs.iter().copied().enumerate().filter(|(_, r)| r.right > r.left).collect();
+    let mut out = Vec::new();
+    for pair in visible.windows(2) {
+        let ((li, lr), (ri, rr)) = (pair[0], pair[1]);
+        if skip_pair == Some((li, ri)) {
+            continue;
+        }
+        if is_idle(li) && is_idle(ri) && rr.left >= lr.right {
+            out.push(((lr.right + rr.left) / 2, lr.top, lr.bottom));
+        }
+    }
+    if let Some(&(li, lr)) = visible.last()
+        && is_idle(li)
+        && plus.right > plus.left
+        && plus.left >= lr.right
+    {
+        out.push(((lr.right + plus.left) / 2, lr.top, lr.bottom));
+    }
+    out
+}
+
+#[cfg(test)]
+mod divider_tests {
+    use super::*;
+
+    #[test]
+    fn edge_style_dividers_appear_only_between_adjacent_inactive_tabs() {
+        let tabs = [
+            rc(12, 8, 112, 36),
+            rc(116, 8, 216, 36),
+            rc(220, 8, 320, 36),
+        ];
+        let plus = rc(324, 10, 350, 34);
+        // Active = tab 2 (matching screenshot): divider between 0 & 1 only, none next to active tab 2.
+        let divs = inactive_tab_dividers(&tabs, plus, |i| i != 2, None);
+        assert_eq!(divs, vec![(114, 8, 36)]);
+
+        // Hovering tab 1 hides the divider beside it.
+        let divs_hover = inactive_tab_dividers(&tabs, plus, |i| i != 2 && i != 1, None);
+        assert!(divs_hover.is_empty());
+
+        // Active = tab 0: divider between inactive 1 & 2, and between inactive 2 & '+'.
+        let divs_first_active = inactive_tab_dividers(&tabs, plus, |i| i != 0, None);
+        assert_eq!(divs_first_active, vec![(218, 8, 36), (322, 8, 36)]);
+
+        // Skip pinned-block boundary pair (already painted separately).
+        let divs_skip = inactive_tab_dividers(&tabs, plus, |i| i != 2, Some((0, 1)));
+        assert!(divs_skip.is_empty());
+    }
 }

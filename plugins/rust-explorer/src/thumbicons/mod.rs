@@ -8,7 +8,7 @@ mod queue;
 use crate::*;
 use cache::{ImageListSlots, PixelCache, PublishQueue};
 use queue::{Ask, FlightGuard, FlightKey, FlightTracker, Queue};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -44,19 +44,20 @@ static INBOX: Mutex<Inbox> = Mutex::new(Inbox { items: VecDeque::new(), wake_pos
 fn cache_gen() -> u32 { CACHE_GEN.load(Ordering::Acquire) }
 
 thread_local! {
-    static SLOTS: RefCell<ImageListSlots> = RefCell::new(ImageListSlots::default());
-    static SLOTS_GROUPED: RefCell<ImageListSlots> = RefCell::new(ImageListSlots::default());
+    /// Per-`HIMAGELIST` placeholder slot maps (keyed by `himl`/`ghiml` handle so dual panes never collide).
+    static SLOTS: RefCell<HashMap<isize, ImageListSlots>> = RefCell::new(HashMap::new());
     static CACHE: RefCell<PixelCache> = RefCell::new(PixelCache::new());
     static PUBLISH: RefCell<PublishQueue> = RefCell::new(PublishQueue::default());
-    static SYS_WAITERS: RefCell<WaiterMap<i32>> = RefCell::new(WaiterMap::default());
+    /// Per-`HIMAGELIST` visible row waiters waiting on unresolved system icons.
+    static SYS_WAITERS: RefCell<HashMap<isize, WaiterMap<i32>>> = RefCell::new(HashMap::new());
 }
 
-fn with_slots<R>(grouped: bool, f: impl FnOnce(&ImageListSlots) -> R) -> R {
-    if grouped { SLOTS_GROUPED.with_borrow(f) } else { SLOTS.with_borrow(f) }
+fn slot_contains(himl: isize, sys: i32) -> bool {
+    SLOTS.with_borrow(|m| m.get(&himl).is_some_and(|s| s.contains(sys)))
 }
 
-fn with_slots_mut<R>(grouped: bool, f: impl FnOnce(&mut ImageListSlots) -> R) -> R {
-    if grouped { SLOTS_GROUPED.with_borrow_mut(f) } else { SLOTS.with_borrow_mut(f) }
+fn with_slots_mut<R>(himl: isize, f: impl FnOnce(&mut ImageListSlots) -> R) -> R {
+    SLOTS.with_borrow_mut(|m| f(m.entry(himl).or_default()))
 }
 
 fn has_inbox_items() -> bool { !INBOX.lock().unwrap_or_else(|e| e.into_inner()).items.is_empty() }
@@ -76,7 +77,7 @@ fn enqueue_ready(hwnd: isize, item: Ready) {
     if hwnd == 0 { return; }
     let should_post = {
         let mut g = INBOX.lock().unwrap_or_else(|e| e.into_inner());
-        if !wm::LISTING.is_live(item.era) || item.epoch != cache_gen() || item.px != thumb() {
+        if !wm::LISTING.is_live(item.era) || item.epoch != cache_gen() || !dual::is_live_thumb_px(item.px) {
             return;
         }
         g.items.push_back(item);
@@ -90,7 +91,7 @@ fn enqueue_ready(hwnd: isize, item: Ready) {
 fn finish_extract(ask: Ask, pixels: Option<Box<[u32]>>) {
     let Some(pixels) = pixels else { return; };
     let (era, epoch, px, sys) = (ask.era(), ask.epoch(), ask.px(), ask.sys());
-    if wm::LISTING.is_live(era) && epoch == cache_gen() && px == thumb() {
+    if wm::LISTING.is_live(era) && epoch == cache_gen() && dual::is_live_thumb_px(px) {
         enqueue_ready(ask.hwnd, Ready { era, epoch, sys, px, pixels, _flight: ask.flight });
     }
 }
@@ -101,7 +102,7 @@ fn spawn_workers() -> bool {
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         loop {
-            let ask = WORK.next(|| wm::LISTING.current(), cache_gen, thumb);
+            let ask = WORK.next(|| wm::LISTING.current(), cache_gen, dual::is_live_thumb_px);
             let pixels = desk_icons::icon_pixels(ask.sys(), ask.px());
             finish_extract(ask, pixels);
         }
@@ -133,26 +134,26 @@ fn add_to_imagelist(himl: isize, grouped: bool, sys: i32, px: i32, pixels: &[u32
         };
         let count = ImageList_GetImageCount(himl as _);
         let (_, ph_cap) = listing::pictures::slot_budgets(himl, px, grouped);
-        let (mut reuse, mut capped) = with_slots_mut(grouped, |s| s.take_reusable(sys, count, ph_cap));
+        let (mut reuse, mut capped) = with_slots_mut(himl, |s| s.take_reusable(sys, count, ph_cap));
         if reuse.is_none() && listing::pictures::at_capacity(himl, count as usize, px, grouped) {
             capped = true;
-            reuse = listing::pictures::reclaim_slot_for_placeholder(grouped, count)
-                .or_else(|| with_slots_mut(grouped, |s| s.evict_oldest(count)));
+            reuse = listing::pictures::reclaim_slot_for_placeholder(himl, grouped, count)
+                .or_else(|| with_slots_mut(himl, |s| s.evict_oldest(count)));
         }
         let idx = match reuse {
             Some(slot) if ImageList_Replace(himl as _, slot, img as _, ptr::null_mut()) != 0 => slot,
-            Some(slot) => { with_slots_mut(grouped, |s| s.push_free(slot)); -1 }
+            Some(slot) => { with_slots_mut(himl, |s| s.push_free(slot)); -1 }
             None if capped => -1,
             None => ImageList_Add(himl as _, img as _, ptr::null_mut()),
         };
         windows_sys::Win32::Graphics::Gdi::DeleteObject(img as _);
         idx
     };
-    (slot >= 0).then(|| { with_slots_mut(grouped, |s| s.insert(sys, slot)); slot })
+    (slot >= 0).then(|| { with_slots_mut(himl, |s| s.insert(sys, slot)); slot })
 }
 
-fn queue_publish(h: HWND, grouped: bool, sys: i32) {
-    if h.is_null() || sys < 0 || !PUBLISH.with_borrow_mut(|p| p.push(grouped, sys)) { return; }
+fn queue_publish(h: HWND, himl: isize, grouped: bool, px: i32, sys: i32) {
+    if h.is_null() || himl == 0 || sys < 0 || px <= 0 || !PUBLISH.with_borrow_mut(|p| p.push(himl, grouped, px, sys)) { return; }
     PUB_PENDING.store(true, Ordering::Release);
     let should_post = {
         let mut g = INBOX.lock().unwrap_or_else(|e| e.into_inner());
@@ -163,10 +164,10 @@ fn queue_publish(h: HWND, grouped: bool, sys: i32) {
 
 fn cached_slot(h: HWND, himl: isize, grouped: bool, sys: i32, px: i32) -> Option<i32> {
     if sys < 0 || himl == 0 { return None; }
-    if let Some(slot) = with_slots_mut(grouped, |s| s.get_lru(sys)) { return Some(slot); }
+    if let Some(slot) = SLOTS.with_borrow_mut(|m| m.get_mut(&himl).and_then(|s| s.get_lru(sys))) { return Some(slot); }
     if !CACHE.with_borrow(|c| c.contains(sys, px)) { return None; }
     // Real UI windows defer DIB/ImageList mutations to WM_THUMB_ICON; headless null-HWND tests install directly (#3040).
-    if !h.is_null() { queue_publish(h, grouped, sys); return None; }
+    if !h.is_null() { queue_publish(h, himl, grouped, px, sys); return None; }
     CACHE.with_borrow(|c| c.get(sys, px).and_then(|p| add_to_imagelist(himl, grouped, sys, px, p)))
 }
 
@@ -175,22 +176,22 @@ pub(crate) fn thumb_icon(h: HWND, himl: isize, grouped: bool, sys: i32, is_dir: 
     if sys < 0 || himl == 0 { return None; }
     let px = thumb();
     if let Some(slot) = cached_slot(h, himl, grouped, sys, px) { return Some(slot); }
-    if let Some(r) = row { SYS_WAITERS.with_borrow_mut(|w| w.note(sys, r)); }
+    if let Some(r) = row { SYS_WAITERS.with_borrow_mut(|m| m.entry(himl).or_default().note(sys, r)); }
     if !CACHE.with_borrow(|c| c.contains(sys, px)) { queue_extract(h, sys, px); }
     if let Some(base) = rowicons::cached_base_icon(is_dir).filter(|&b| b >= 0 && b != sys) {
         if let Some(slot) = cached_slot(h, himl, grouped, base, px) { return Some(slot); }
-        if let Some(r) = row { SYS_WAITERS.with_borrow_mut(|w| w.note(base, r)); }
+        if let Some(r) = row { SYS_WAITERS.with_borrow_mut(|m| m.entry(himl).or_default().note(base, r)); }
         if !CACHE.with_borrow(|c| c.contains(base, px)) { queue_extract(h, base, px); }
     }
     None
 }
 
-fn purge_stale_inbox(era: u32, epoch: u32, px: i32) {
+fn purge_stale_inbox(era: u32, epoch: u32) {
     let dropped: Vec<Ready> = {
         let mut g = INBOX.lock().unwrap_or_else(|e| e.into_inner());
         let (mut keep, mut out) = (VecDeque::with_capacity(g.items.len()), Vec::new());
         while let Some(r) = g.items.pop_front() {
-            if r.era == era && r.epoch == epoch && r.px == px { keep.push_back(r); } else { out.push(r); }
+            if r.era == era && r.epoch == epoch && dual::is_live_thumb_px(r.px) { keep.push_back(r); } else { out.push(r); }
         }
         g.items = keep;
         out
@@ -199,63 +200,96 @@ fn purge_stale_inbox(era: u32, epoch: u32, px: i32) {
 }
 
 pub(crate) fn on_renumber() {
-    let (era, epoch, px) = (wm::LISTING.current(), cache_gen(), thumb());
-    IN_FLIGHT.retain_live(era, epoch, px);
-    SYS_WAITERS.with_borrow_mut(WaiterMap::clear);
-    purge_stale_inbox(era, epoch, px);
+    let (era, epoch) = (wm::LISTING.current(), cache_gen());
+    IN_FLIGHT.retain_live(era, epoch, dual::is_live_thumb_px);
+    SYS_WAITERS.with_borrow_mut(HashMap::clear);
+    purge_stale_inbox(era, epoch);
 }
 
+/// Clears placeholder slots only for the specified emptied/replaced `HIMAGELIST` handles,
+/// leaving the opposite dual-pane's image-list slots completely intact.
+pub(crate) fn forget_slots_for(himl: isize, ghiml: isize) {
+    for il in [himl, ghiml] {
+        if il == 0 { continue; }
+        SLOTS.with_borrow_mut(|m| { m.remove(&il); });
+        SYS_WAITERS.with_borrow_mut(|m| { m.remove(&il); });
+        PUBLISH.with_borrow_mut(|p| p.remove_himl(il));
+    }
+    let pub_more = PUBLISH.with_borrow(|p| !p.is_empty());
+    PUB_PENDING.store(pub_more, Ordering::Release);
+    let (era, epoch) = (wm::LISTING.current(), cache_gen());
+    IN_FLIGHT.retain_live(era, epoch, dual::is_live_thumb_px);
+    CACHE.with_borrow_mut(|c| c.retain_px(dual::is_live_thumb_px));
+    purge_stale_inbox(era, epoch);
+}
+
+#[cfg(test)]
 pub(crate) fn forget_slots() {
-    SLOTS.with_borrow_mut(ImageListSlots::clear_all);
-    SLOTS_GROUPED.with_borrow_mut(ImageListSlots::clear_all);
+    SLOTS.with_borrow_mut(HashMap::clear);
     PUBLISH.with_borrow_mut(PublishQueue::clear);
     PUB_PENDING.store(false, Ordering::Release);
-    SYS_WAITERS.with_borrow_mut(WaiterMap::clear);
+    SYS_WAITERS.with_borrow_mut(HashMap::clear);
     IN_FLIGHT.clear();
-    let (era, epoch, px) = (wm::LISTING.current(), cache_gen(), thumb());
-    CACHE.with_borrow_mut(|c| c.sync_px(px));
-    purge_stale_inbox(era, epoch, px);
+    let (era, epoch) = (wm::LISTING.current(), cache_gen());
+    CACHE.with_borrow_mut(|c| c.retain_px(dual::is_live_thumb_px));
+    purge_stale_inbox(era, epoch);
 }
 
 pub(crate) fn clear_cache() {
     CACHE_GEN.fetch_add(1, Ordering::AcqRel);
-    SLOTS.with_borrow_mut(ImageListSlots::recycle_all);
-    SLOTS_GROUPED.with_borrow_mut(ImageListSlots::recycle_all);
+    SLOTS.with_borrow_mut(|m| for s in m.values_mut() { s.recycle_all(); });
     PUBLISH.with_borrow_mut(PublishQueue::clear);
     PUB_PENDING.store(false, Ordering::Release);
-    SYS_WAITERS.with_borrow_mut(WaiterMap::clear);
+    SYS_WAITERS.with_borrow_mut(HashMap::clear);
     IN_FLIGHT.clear();
     CACHE.with_borrow_mut(PixelCache::clear);
     let dropped: Vec<Ready> = { let mut g = INBOX.lock().unwrap_or_else(|e| e.into_inner()); g.wake_posted = false; g.items.drain(..).collect() };
     drop(dropped);
 }
 
-/// `WM_THUMB_ICON` / `DRAIN_TIMER`: installs finished placeholder icons within a 6 ms budget and repaints waiting rows.
+/// `WM_THUMB_ICON` / `DRAIN_TIMER`: installs finished placeholder icons within a 6 ms budget for both active and
+/// dual-pane partner image lists and repaints each pane's waiting rows independently.
 pub(crate) unsafe fn drain(h: HWND) {
     let start = Instant::now();
-    let (cur_gen, cur_px) = (cache_gen(), thumb());
-    let (target_himl, grouped, active_thumbs) = ST.with_borrow(|st| (if st.grouped_icons { st.ghiml } else { st.himl }, st.grouped_icons, st.thumbs && !viewmode::compact_icon()));
-    let mut ready_sys: HashSet<i32> = HashSet::new();
+    let cur_gen = cache_gen();
+    let active_target = ST.with_borrow(|st| (
+        if st.grouped_icons { st.ghiml } else { st.himl },
+        st.grouped_icons,
+        thumb(),
+        st.list,
+        st.thumbs && !viewmode::compact_icon(),
+        true,
+    ));
+    let mut targets = vec![active_target];
+    if let Some((p_himl, p_grouped, p_px, p_list, p_active_thumbs)) = dual::partner_thumb_target() {
+        targets.push((p_himl, p_grouped, p_px, p_list, p_active_thumbs, false));
+    }
+    let mut ready_by_himl: HashMap<isize, HashSet<i32>> = HashMap::new();
     let mut applied = 0usize;
 
     while applied < MAX_PER_SLICE && start.elapsed() < SLICE_BUDGET {
-        let Some((want_grouped, sys)) = PUBLISH.with_borrow_mut(PublishQueue::pop) else { break };
-        if want_grouped != grouped || target_himl == 0 || with_slots(grouped, |s| s.contains(sys)) { continue; }
-        if CACHE.with_borrow(|c| c.get(sys, cur_px).and_then(|p| add_to_imagelist(target_himl, grouped, sys, cur_px, p))).is_some() {
-            ready_sys.insert(sys);
+        let Some((want_himl, want_grouped, want_px, sys)) = PUBLISH.with_borrow_mut(PublishQueue::pop) else { break };
+        let live = targets.iter().any(|&(t_himl, t_grouped, t_px, ..)| t_himl == want_himl && t_grouped == want_grouped && t_px == want_px);
+        if !live || want_himl == 0 || slot_contains(want_himl, sys) { continue; }
+        if CACHE.with_borrow(|c| c.get(sys, want_px).and_then(|p| add_to_imagelist(want_himl, want_grouped, sys, want_px, p))).is_some() {
+            ready_by_himl.entry(want_himl).or_default().insert(sys);
             applied += 1;
         }
     }
 
     while applied < MAX_PER_SLICE && start.elapsed() < SLICE_BUDGET {
         let Some(Ready { era, epoch, sys, px, pixels, _flight }) = INBOX.lock().unwrap_or_else(|e| e.into_inner()).items.pop_front() else { break };
-        if epoch != cur_gen || px != cur_px { continue; }
+        if epoch != cur_gen || !dual::is_live_thumb_px(px) { continue; }
         CACHE.with_borrow_mut(|c| c.insert(sys, px, pixels, MAX_CACHE_BYTES));
-        if wm::LISTING.is_live(era) && target_himl != 0 && !with_slots(grouped, |s| s.contains(sys))
-            && CACHE.with_borrow(|c| c.get(sys, cur_px).and_then(|p| add_to_imagelist(target_himl, grouped, sys, cur_px, p))).is_some()
-        {
-            ready_sys.insert(sys);
-            applied += 1;
+        if wm::LISTING.is_live(era) {
+            for &(t_himl, t_grouped, t_px, _, t_active_thumbs, is_active) in &targets {
+                if t_himl != 0 && t_px == px && (is_active || t_active_thumbs) && !slot_contains(t_himl, sys)
+                    && CACHE.with_borrow(|c| c.get(sys, px).and_then(|p| add_to_imagelist(t_himl, t_grouped, sys, px, p))).is_some()
+                {
+                    ready_by_himl.entry(t_himl).or_default().insert(sys);
+                    applied += 1;
+                }
+            }
         }
         drop(_flight);
     }
@@ -272,23 +306,32 @@ pub(crate) unsafe fn drain(h: HWND) {
         }
     } else if !h.is_null() { unsafe { KillTimer(h, DRAIN_TIMER); } }
 
-    if active_thumbs && !ready_sys.is_empty() {
-        let no_thumbs = icons_only::on();
-        match SYS_WAITERS.with_borrow_mut(|w| w.take_many(&ready_sys)) {
-            TakenWaiters::All => {
-                let list = ST.with_borrow(|st| st.list);
-                if !list.is_null() { unsafe { InvalidateRect(list, ptr::null(), 0); } }
+    let no_thumbs = icons_only::on();
+    for &(t_himl, _, _, t_list, t_active_thumbs, _) in &targets {
+        if !t_active_thumbs || t_himl == 0 { continue; }
+        let Some(ready_sys) = ready_by_himl.remove(&t_himl) else { continue };
+        if ready_sys.is_empty() { continue; }
+        let taken = SYS_WAITERS.with_borrow_mut(|m| m.get_mut(&t_himl).map(|w| w.take_many(&ready_sys)));
+        match taken {
+            Some(TakenWaiters::All) => {
+                if !t_list.is_null() { unsafe { InvalidateRect(t_list, ptr::null(), 0); } }
             }
-            TakenWaiters::Rows(waiting) if !waiting.is_empty() => {
-                let (list, dirty) = ST.with_borrow(|st| (
-                    st.list,
-                    waiting.into_iter().filter(|&i| st.rows.get(i).is_some_and(|r| !r.hdr && (no_thumbs || r.thumb < 0))).collect::<Vec<_>>(),
-                ));
-                unsafe { listing::pictures::redraw_rows(list, &dirty); }
+            Some(TakenWaiters::Rows(waiting)) if !waiting.is_empty() => {
+                let dirty = dual::with_pane_of_himl(t_himl, || {
+                    ST.with_borrow(|st| {
+                        waiting.into_iter().filter(|&i| st.rows.get(i).is_some_and(|r| !r.hdr && (no_thumbs || r.thumb < 0))).collect::<Vec<_>>()
+                    })
+                }).unwrap_or_default();
+                unsafe { listing::pictures::redraw_rows(t_list, &dirty); }
             }
             _ => {}
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn seed_test_cache(sys: i32, px: i32, pixels: Box<[u32]>) {
+    CACHE.with_borrow_mut(|c| c.insert(sys, px, pixels, MAX_CACHE_BYTES));
 }
 
 #[cfg(test)]
@@ -341,8 +384,7 @@ mod tests {
             ImageList_Remove(himl as _, -1);
             ImageList_Remove(ghiml as _, -1);
             forget_slots();
-            assert!(SLOTS.with_borrow(|s| s.map.is_empty() && s.free.is_empty()));
-            assert!(SLOTS_GROUPED.with_borrow(|s| s.map.is_empty() && s.free.is_empty()));
+            assert!(SLOTS.with_borrow(|m| m.is_empty()));
             assert_eq!(thumb_icon(ptr::null_mut(), himl, false, 77, false, None), Some(0));
             assert_eq!(thumb_icon(ptr::null_mut(), ghiml, true, 77, false, None), Some(0));
 
@@ -433,7 +475,7 @@ mod tests {
             drain(ptr::null_mut());
             assert!(CACHE.with_borrow(|c| c.get(55, 32).is_none()), "worker result from old gen must not warm CACHE");
             assert!(CACHE.with_borrow(|c| c.get(56, 32).is_none()), "drained result from old gen must not warm CACHE");
-            assert!(SLOTS.with_borrow(|s| s.get(55).is_none() && s.get(56).is_none()), "old gen must not install into SLOTS");
+            assert!(SLOTS.with_borrow(|m| m.get(&himl).is_none_or(|s| s.get(55).is_none() && s.get(56).is_none())), "old gen must not install into SLOTS");
             assert_eq!(ImageList_GetImageCount(himl as _), 0, "himl must remain untouched by stale gen");
 
             ST.with_borrow_mut(|st| { st.himl = prev.0; st.grouped_icons = prev.1; });
@@ -496,10 +538,10 @@ mod tests {
                 g.wake_posted = true;
             }
             drain(ptr::null_mut());
-            assert_eq!(SLOTS.with_borrow(|s| s.get(10)), None, "stale era not added to himl");
+            assert_eq!(SLOTS.with_borrow(|m| m.get(&himl).and_then(|s| s.get(10))), None, "stale era not added to himl");
             assert!(CACHE.with_borrow(|c| c.get(10, 32).is_some()), "same-gen same-size pixels still warm cache");
-            assert_eq!(SLOTS.with_borrow(|s| s.get(11)), None, "wrong size dropped");
-            assert_eq!(SLOTS.with_borrow(|s| s.get(12)), Some(0), "live icon installed");
+            assert_eq!(SLOTS.with_borrow(|m| m.get(&himl).and_then(|s| s.get(11))), None, "wrong size dropped");
+            assert_eq!(SLOTS.with_borrow(|m| m.get(&himl).and_then(|s| s.get(12))), Some(0), "live icon installed");
             assert!(!INBOX.lock().unwrap().wake_posted);
             assert_eq!(IN_FLIGHT.len(), 0);
 
@@ -527,7 +569,7 @@ mod tests {
                 g.wake_posted = true;
             }
             drain(ptr::null_mut());
-            assert_eq!(SLOTS_GROUPED.with_borrow(|s| s.get(19)), Some(0));
+            assert_eq!(SLOTS.with_borrow(|m| m.get(&ghiml).and_then(|s| s.get(19))), Some(0));
             assert_eq!(ImageList_GetImageCount(ghiml as _), 1);
 
             ST.with_borrow_mut(|st| { st.ghiml = prev.0; st.grouped_icons = prev.1; });

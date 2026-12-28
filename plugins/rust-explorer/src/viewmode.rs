@@ -45,6 +45,8 @@ pub(super) fn compact_icon() -> bool { small() || list() }
 /// The icon view's picture size, in logical pixels, is now `size`.
 pub(super) fn size_set(size: i32) { SMALL_ON.store(size == SMALL, Relaxed); }
 pub(super) fn list_set(on: bool) { LIST_ON.store(on, Relaxed); }
+pub(crate) fn swap_small(on: bool) -> bool { SMALL_ON.swap(on, Relaxed) }
+pub(crate) fn swap_list(on: bool) -> bool { LIST_ON.swap(on, Relaxed) }
 /// The current view in `folders.txt` representation.
 pub(super) fn current_view() -> (bool, i32) {
     let thumbs = ST.with_borrow(|st| st.thumbs);
