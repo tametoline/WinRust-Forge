@@ -96,6 +96,53 @@ pub(super) fn screen_to_workspace(r: RECT, monitor: RECT, work: RECT) -> RECT {
     RECT { left: r.left - dx, top: r.top - dy, right: r.right - dx, bottom: r.bottom - dy }
 }
 
+/// Converts a `WINDOWPLACEMENT` workspace-coordinate rectangle back into screen coordinates
+/// for `CreateWindowExW` so the window is created directly on its saved monitor at that monitor's DPI.
+pub(super) fn workspace_to_screen(r: RECT, monitor: RECT, work: RECT) -> RECT {
+    let (dx, dy) = (work.left - monitor.left, work.top - monitor.top);
+    RECT { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy }
+}
+
+/// Computes the initial `(x, y, width, height)` for `CreateWindowExW`.
+/// Creating the window directly on its saved monitor prevents `SetWindowPlacement` from teleporting
+/// across mixed-DPI monitors (e.g. clicking a shortcut on a 150% DPI monitor while Explorer was saved
+/// on a 100% DPI monitor), which otherwise fires `WM_DPICHANGED` and shrinks/inflates the saved size.
+pub(super) fn initial_window_rect(saved: Option<(bool, RECT)>) -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::{
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect},
+        UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+    };
+    if let Some((_, ws)) = saved {
+        let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        let mon = unsafe { MonitorFromRect(&ws, MONITOR_DEFAULTTONEAREST) };
+        let sr = if !mon.is_null() && unsafe { GetMonitorInfoW(mon, &mut mi) } != 0 {
+            workspace_to_screen(ws, mi.rcMonitor, mi.rcWork)
+        } else {
+            ws
+        };
+        return (sr.left, sr.top, (sr.right - sr.left).max(200), (sr.bottom - sr.top).max(150));
+    }
+    let dpi = unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        let (mut x, mut y) = (0u32, 0u32);
+        if GetCursorPos(&mut pt) != 0 {
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if !mon.is_null() && GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut x, &mut y) == 0 && x >= 48 {
+                x as i32
+            } else {
+                ui::sc(96)
+            }
+        } else {
+            ui::sc(96)
+        }
+    };
+    let w = (1000 * dpi + 48) / 96;
+    let h = (660 * dpi + 48) / 96;
+    let p = winrust_common::place::centered(w, h);
+    (p.x, p.y, p.w, p.h)
+}
+
 /// Decides `(maximized, workspace_rect)` to persist for a browser window.
 /// - Hidden windows (`SW_HIDE`, e.g., deferred close while a file job runs) return `None` so they do not clobber saved state.
 /// - Normal / Aero-Snapped / Snap-Layout windows prefer `actual_ws` (converted from `GetWindowRect`) over stale pre-snap `wp_normal`.
@@ -137,6 +184,11 @@ fn visible_workspace_rect(h: HWND) -> Option<RECT> {
     } else {
         Some(wr)
     }
+}
+
+/// True once initial startup placement (`SetWindowPlacement` / `ShowWindow`) has completed.
+pub(super) fn is_place_ready() -> bool {
+    PLACE_READY.get()
 }
 
 /// Enables live geometry persistence once startup placement (`saved_place()`) has finished showing the window.

@@ -81,8 +81,12 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                 } else {
                     rescale_thumbs();
                     ui::restyle(h); // re-measures the columns at the new DPI
-                    let r = &*(lp as *const RECT);
-                    SetWindowPos(h, ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                    // Only apply Windows' suggested rect during live cross-monitor moves; ignore any startup
+                    // WM_DPICHANGED before initial placement completes so the saved window size is never scaled down.
+                    if places::is_place_ready() {
+                        let r = &*(lp as *const RECT);
+                        SetWindowPos(h, ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
                     let mut client = RECT::default();
                     GetClientRect(h, &mut client);
                     ui::layout_children(client.right, client.bottom);

@@ -58,14 +58,11 @@ fn load_with(h: HWND, dir: PathBuf, ready: Option<Ready>) {
     let seen = ready.as_ref().map_or_else(|| changed_at(&dir), |r| r.0); // taken before reading, so a change in between is not missed
     let sort = (SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
     let set_sort = |(col, asc)| { SORT_COL.store(col, Relaxed); SORT_ASC.store(asc, Relaxed); };
-    let view_before = { let (t, s) = viewmode::current_view(); (s, t) };
+    let mut folder_view = None;
     if !desk() {
-        let (folder_sort, folder_view) = folders::for_dir(&dir); // each folder has its own sort and view
+        let (folder_sort, base_view, has_own_view) = folders::for_dir_with_own(&dir); // each folder has its own sort and view
         set_sort(folder_sort);
-        // a view picked in an archive is not remembered: it stays until the window goes elsewhere
-        if moved || !in_zip() {
-            apply_folder_view(folder_view.1, folder_view.0);
-        }
+        folder_view = Some((base_view, has_own_view));
         if moved { remember_scroll(); }
         clear_search_live();
         ui::set_search(None); // a folder again: the pill shows its path, and rows group again
@@ -81,9 +78,15 @@ fn load_with(h: HWND, dir: PathBuf, ready: Option<Ready>) {
     };
     let Some(rows) = rows else {
         set_sort(sort);
-        apply_folder_view(view_before.0, view_before.1);
         return
     };
+    if let Some((base_view, has_own_view)) = folder_view {
+        // a view picked in an archive is not remembered: it stays until the window goes elsewhere
+        if moved || !in_zip() {
+            let (thumbs, size) = auto_view::resolve_view_for_rows(&dir, base_view, has_own_view, &rows);
+            apply_folder_view(size, thumbs);
+        }
+    }
     if moved && !desk() { folders::visited(&dir); }
     load_rows(h, dir, seen, rows, false);
 }
@@ -107,7 +110,12 @@ fn show(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, rows: Vec<Ro
     clear_search_live();
     ui::set_search(None);
     ui::place_edit(ST.with_borrow(|st| st.tab));
-    let (thumbs, size) = folders::for_dir(&dir).1; // each folder has its own view
+    let (_, base_view, has_own_view) = folders::for_dir_with_own(&dir); // each folder has its own view
+    let (thumbs, size) = if quiet {
+        base_view
+    } else {
+        auto_view::resolve_view_for_rows(&dir, base_view, has_own_view, &rows)
+    };
     apply_folder_view(size, thumbs);
     load_rows(h, dir, seen, rows, quiet);
 }

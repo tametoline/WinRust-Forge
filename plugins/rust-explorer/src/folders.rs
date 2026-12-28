@@ -233,6 +233,14 @@ fn sized((thumbs, size): (bool, i32), usual: i32) -> (bool, i32) { (thumbs, if !
 /// the nearest folder above with one, else the one picked for all folders, else `default_view()`, This PC's to details.
 pub(super) fn for_dir(dir: &Path) -> ((usize, bool), (bool, i32)) { let c = synced(); resolve(&c.v, &c.index, dir, default_view()) }
 
+/// Like `for_dir`, also reporting whether `dir` itself has an explicit saved view in `folders.txt`.
+pub(super) fn for_dir_with_own(dir: &Path) -> ((usize, bool), (bool, i32), bool) {
+    let c = synced();
+    let (sort, view) = resolve(&c.v, &c.index, dir, default_view());
+    let has_own_view = c.index.get(&norm(&dir.to_string_lossy())).and_then(|&i| c.v[i].view).is_some();
+    (sort, view, has_own_view)
+}
+
 fn resolve(v: &[Folder], idx: &HashMap<String, usize>, dir: &Path, usual: (bool, i32)) -> ((usize, bool), (bool, i32)) {
     let pc = this_pc(dir);
     let everywhere = idx.get(EVERYWHERE).filter(|_| !pc).map(|&i| &v[i]);

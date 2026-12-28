@@ -209,8 +209,17 @@ mod tests {
         // Secondary monitor with left docked bar (monitor.left=1920, work.left=1999): removes +79px offset.
         let mon = RECT { left: 1920, top: -531, right: 3840, bottom: 549 };
         let work = RECT { left: 1999, top: -531, right: 3840, bottom: 518 };
-        let ws = super::screen_to_workspace(RECT { left: 2100, top: -400, right: 3300, bottom: 400 }, mon, work);
+        let screen_r = RECT { left: 2100, top: -400, right: 3300, bottom: 400 };
+        let ws = super::screen_to_workspace(screen_r, mon, work);
         assert_eq!((ws.left, ws.top, ws.right, ws.bottom), (2021, -400, 3221, 400));
+        let back = super::workspace_to_screen(ws, mon, work);
+        assert_eq!((back.left, back.top, back.right, back.bottom), (screen_r.left, screen_r.top, screen_r.right, screen_r.bottom));
+
+        // Initial CreateWindowExW rect uses the saved monitor & exact saved size (never cursor monitor's size).
+        let saved_ws = RECT { left: 120, top: 80, right: 1585, bottom: 1046 };
+        let (x, y, w, h) = super::initial_window_rect(Some((false, saved_ws)));
+        assert_eq!((w, h), (1465, 966));
+        assert!(x >= 0 && y >= 0, "primary saved rect stays on primary monitor: ({x}, {y})");
     }
 
     #[test]
