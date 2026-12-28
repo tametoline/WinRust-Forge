@@ -252,13 +252,15 @@ fn recycle_copies(items: &[CopyRecord], p: &Progress, retired: &mut std::collect
 fn modal(h: isize, title: String, work: impl FnOnce(&Arc<Progress>) -> Recycled + Send) -> Recycled {
     let Some(p) = begin(h, title) else { return Recycled::empty(crate::sh::Outcome::Cancelled) };
     let id = p.id;
-    let result = std::thread::scope(|s| {
-        let worker = s.spawn(|| work(&p));
+    std::thread::scope(|s| {
+        let worker = s.spawn(|| {
+            let result = work(&p);
+            complete(&p, matches!(result.outcome, crate::sh::Outcome::Failed(_)));
+            result
+        });
         crate::progress::wait_for_result(id, || worker.is_finished());
         worker.join().unwrap()
-    });
-    complete(&p, matches!(result.outcome, crate::sh::Outcome::Failed(_)));
-    result
+    })
 }
 
 #[cfg(test)]

@@ -25,7 +25,7 @@ use windows_sys::Win32::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
             HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow, KillTimer, LoadCursorW, LoadIconW, MSG,
             PostMessageW, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
             SystemParametersInfoW, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
             WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW,
             WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
@@ -36,9 +36,35 @@ use windows_sys::Win32::{
 const CLASS: &str = "RxProgress";
 const PROGRESS_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 const TIMER: usize = 1;
-const LINGER_MS: u64 = 250; // the completed state stays this long before the window closes itself
+const POLL_MS: u32 = 100; // polling interval while a job runs
+const SHOW_DELAY_MS: u64 = 400; // Windows 11-style delay: quick copies, moves, and deletes finish without flashing a popup
+const LINGER_MS: u64 = 250; // once shown, the completed state stays this long before the window closes itself
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
 const WM_JOB_ENDED: u32 = 0x8000 + 0x51; // posted by a job's worker when it finishes, so the dialog does not wait for its timer
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RevealAction {
+    /// Job finished before the dialog ever appeared: close silently with no linger.
+    CloseSilently,
+    /// Grace period elapsed or an interactive prompt (e.g. file-in-use) appeared: show now.
+    RevealNow,
+    /// Still within the grace window with no interactive prompt: keep hidden.
+    StayHidden,
+    /// Already visible: follow the normal live-paint and post-completion linger lifecycle.
+    Visible,
+}
+
+fn reveal_action(shown: bool, done: bool, has_panel: bool, elapsed: Duration) -> RevealAction {
+    if shown {
+        RevealAction::Visible
+    } else if done {
+        RevealAction::CloseSilently
+    } else if has_panel || elapsed >= Duration::from_millis(SHOW_DELAY_MS) {
+        RevealAction::RevealNow
+    } else {
+        RevealAction::StayHidden
+    }
+}
 
 #[derive(Clone)]
 struct Snap {
@@ -65,6 +91,8 @@ struct WinState {
     snap: Snap,
     hover: Action,
     tracking: bool,
+    created_at: Instant,
+    shown: bool,
     done_at: Option<Instant>,
 }
 
@@ -121,7 +149,8 @@ fn cascade_pos(work: RECT, ww: i32, wh: i32, step: i32, occupied: &[(i32, i32)])
     (base_x.clamp(work.left, max_x), base_y.clamp(work.top, max_y))
 }
 
-/// Opens a dedicated progress window for `job_id`, cascaded cleanly alongside any already-open progress dialogs.
+/// Creates a dedicated progress window for `job_id`, kept hidden for `SHOW_DELAY_MS`
+/// so quick operations complete silently without flashing a dialog or stealing focus.
 pub(super) unsafe fn show(job_id: u64, what: &str) -> bool {
     let inst = GetModuleHandleW(ptr::null());
     let cls = w(CLASS);
@@ -137,17 +166,7 @@ pub(super) unsafe fn show(job_id: u64, what: &str) -> bool {
     let (ww, wh) = (ui::sc(500), ui::sc(236));
     let mut rc: RECT = zeroed();
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut _ as _, 0);
-    let occupied: Vec<(i32, i32)> = WINDOWS.with_borrow(|m| {
-        m.keys()
-            .filter_map(|&raw| {
-                let h = raw as HWND;
-                if IsWindow(h) == 0 || IsIconic(h) != 0 { return None; }
-                let mut r: RECT = zeroed();
-                (GetWindowRect(h, &mut r) != 0).then_some((r.left, r.top))
-            })
-            .collect()
-    });
-    let (x, y) = cascade_pos(rc, ww, wh, ui::sc(34), &occupied);
+    let (x, y) = cascade_pos(rc, ww, wh, ui::sc(34), &[]);
     let hw = CreateWindowExW(
         WS_EX_APPWINDOW,
         cls.as_ptr(),
@@ -182,17 +201,58 @@ pub(super) unsafe fn show(job_id: u64, what: &str) -> bool {
         panel: None,
     };
     WINDOWS.with_borrow_mut(|m| {
-        m.insert(hw as isize, WinState { job_id, snap, hover: Action::None, tracking: false, done_at: None });
+        m.insert(
+            hw as isize,
+            WinState {
+                job_id,
+                snap,
+                hover: Action::None,
+                tracking: false,
+                created_at: Instant::now(),
+                shown: false,
+                done_at: None,
+            },
+        );
     });
     with_job_hwnds(|m| { m.insert(job_id, hw as isize); });
     ui::dark_title(hw);
-    if SetTimer(hw, TIMER, 120, None) == 0 {
+    if SetTimer(hw, TIMER, POLL_MS, None) == 0 {
         DestroyWindow(hw);
         return false;
     }
+    true
+}
+
+/// Cascades `hw` against currently visible progress dialogs and reveals it.
+unsafe fn reveal(hw: HWND) {
+    let mut cur: RECT = zeroed();
+    let (ww, wh) = if GetWindowRect(hw, &mut cur) != 0 && cur.right > cur.left && cur.bottom > cur.top {
+        (cur.right - cur.left, cur.bottom - cur.top)
+    } else {
+        (ui::sc(500), ui::sc(236))
+    };
+    let mut work: RECT = zeroed();
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as _, 0);
+    let occupied: Vec<(i32, i32)> = WINDOWS.with_borrow(|m| {
+        m.iter()
+            .filter_map(|(&raw, st)| {
+                if raw == hw as isize || !st.shown { return None; }
+                let h = raw as HWND;
+                if IsWindow(h) == 0 || IsIconic(h) != 0 { return None; }
+                let mut r: RECT = zeroed();
+                (GetWindowRect(h, &mut r) != 0).then_some((r.left, r.top))
+            })
+            .collect()
+    });
+    let (x, y) = cascade_pos(work, ww, wh, ui::sc(34), &occupied);
+    SetWindowPos(hw, ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    WINDOWS.with_borrow_mut(|m| {
+        if let Some(w) = m.get_mut(&(hw as isize)) {
+            w.shown = true;
+        }
+    });
     ShowWindow(hw, SW_SHOW);
     bring_to_front(hw);
-    true
 }
 
 /// OLE Drop and Undo need an answer before returning to their caller. Keep only
@@ -301,10 +361,30 @@ unsafe fn tick(hw: HWND) -> bool {
     }
 }
 
-/// Refreshes dialog `hw` from its job and closes it after `LINGER_MS` once finished.
+/// Refreshes dialog `hw` from its job: closes silently if finished before being revealed,
+/// reveals once `SHOW_DELAY_MS` elapses or a conflict prompt appears, and lingers `LINGER_MS`
+/// once shown so the user sees the completed state.
 unsafe fn refresh(hw: HWND) {
-    if tick(hw) {
-        InvalidateRect(hw, ptr::null(), 0);
+    let dirty = tick(hw);
+    let state = WINDOWS.with_borrow(|m| {
+        m.get(&(hw as isize)).map(|w| (w.shown, w.snap.done, w.snap.panel.is_some(), w.created_at.elapsed()))
+    });
+    let Some((shown, done, has_panel, elapsed)) = state else { return; };
+    match reveal_action(shown, done, has_panel, elapsed) {
+        RevealAction::CloseSilently => {
+            DestroyWindow(hw);
+            return;
+        }
+        RevealAction::StayHidden => return,
+        RevealAction::RevealNow => {
+            reveal(hw);
+            InvalidateRect(hw, ptr::null(), 0);
+        }
+        RevealAction::Visible => {
+            if dirty {
+                InvalidateRect(hw, ptr::null(), 0);
+            }
+        }
     }
     let done_since = WINDOWS.with_borrow_mut(|m| {
         let w = m.get_mut(&(hw as isize))?;
@@ -435,5 +515,35 @@ mod tests {
         assert_ne!(p2, p3);
         assert_eq!((p2.0 - p1.0, p2.1 - p1.1), (34, 34));
         assert!(p3.0 + 500 <= work.right && p3.1 + 236 <= work.bottom);
+    }
+
+    #[test]
+    fn reveal_action_defers_fast_jobs_and_surfaces_slow_or_prompting_jobs() {
+        let short = Duration::from_millis(SHOW_DELAY_MS - 1);
+        let ready = Duration::from_millis(SHOW_DELAY_MS);
+        assert_eq!(reveal_action(false, false, false, short), RevealAction::StayHidden);
+        assert_eq!(reveal_action(false, true, false, short), RevealAction::CloseSilently);
+        assert_eq!(reveal_action(false, true, true, ready), RevealAction::CloseSilently);
+        assert_eq!(reveal_action(false, false, true, Duration::ZERO), RevealAction::RevealNow);
+        assert_eq!(reveal_action(false, false, false, ready), RevealAction::RevealNow);
+        assert_eq!(reveal_action(true, false, false, short), RevealAction::Visible);
+        assert_eq!(reveal_action(true, true, false, short), RevealAction::Visible);
+    }
+
+    #[test]
+    fn fast_job_progress_window_closes_without_ever_becoming_visible() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        let job_id = 900_001;
+        unsafe {
+            assert!(show(job_id, "Quick copy"));
+            let hw = with_job_hwnds(|m| m.get(&job_id).copied().unwrap_or(0)) as HWND;
+            assert!(!hw.is_null() && IsWindow(hw) != 0);
+            assert_eq!(IsWindowVisible(hw), 0, "dialog must start hidden during the grace window");
+
+            // Refresh while job is absent (finished immediately) -> destroys silently with no linger.
+            refresh(hw);
+            assert_eq!(IsWindow(hw), 0, "fast job dialog must destroy immediately without showing");
+            assert!(with_job_hwnds(|m| m.get(&job_id).copied()).is_none());
+        }
     }
 }

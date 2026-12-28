@@ -66,10 +66,11 @@ pub(super) fn spawn(h: isize, what: String, f: impl FnOnce(&Arc<Progress>) -> Re
     let ticker = std::thread::spawn({
         let p = p.clone();
         move || {
-            // repaint the status line a few times a second while this job runs
-            while !p.done.load(Relaxed) {
+            // repaint the status line a few times a second while this job runs (wait first so quick ops don't flicker)
+            loop {
+                std::thread::park_timeout(std::time::Duration::from_millis(200));
+                if p.done.load(Relaxed) { break; }
                 unsafe { crate::ui::status_dirty(h as _) };
-                std::thread::sleep(std::time::Duration::from_millis(200));
             }
             drop(p);
         }
@@ -79,6 +80,7 @@ pub(super) fn spawn(h: isize, what: String, f: impl FnOnce(&Arc<Progress>) -> Re
         let r = f(&p);
         let cancelled = p.cancelled();
         complete(&p, matches!(r, Err(_) | Ok(JobProduct::Partial(..))));
+        ticker.thread().unpark();
         let _ = ticker.join();
         let _ = crate::wm::JOB.post(h, job_done(id, cancelled, r));
     });
