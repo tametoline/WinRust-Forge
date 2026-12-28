@@ -62,6 +62,9 @@
 
 ## インストール方法
 
+> [!NOTE]
+> **Windows SmartScreen の警告について**: 配布バイナリ（`.exe`）には商用コード署名を付与していないため、初回実行時に「Windows によって PC が保護されました」と表示される場合があります。続行する場合は **「詳細情報」→「実行」** を選択してください。気になる場合は本リポジトリのソースコードからご自身でビルドすることもできます。
+
 ### 方法 A: インストーラー版（おすすめ）
 1. Releases から `WinRust-Forge-Setup-v1.1.3.exe` をダウンロードして実行します（管理者権限）。
 2. 「ファイル マネージャー」「フォト ビューアー」の 2 つが選択された状態で **インストール**（または **更新…**）をクリックします。
@@ -87,4 +90,4 @@ powershell -ExecutionPolicy Bypass -File scripts\check.ps1
 
 ## License
 
-Upstream [HuhDept/WinRust](https://github.com/HuhDept/WinRust) に準拠します（`MIT OR Apache-2.0`）。
+本プロジェクトは [HuhDept/WinRust](https://github.com/HuhDept/WinRust)（Copyright (c) 2026 Lemxy）を改変・再構成した派生プロジェクトです。ライセンスはアップストリームに準拠し、**MIT OR Apache-2.0** のデュアルライセンスで提供されます（[LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE) を参照）。
