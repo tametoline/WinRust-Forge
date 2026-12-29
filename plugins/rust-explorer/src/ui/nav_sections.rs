@@ -54,7 +54,8 @@ pub(crate) unsafe fn paint_heading(dc: HDC, it: &NavItem, i: usize, y: i32, righ
     text(dc, chevron, rc(right - sc(22), y + sc(6), right - sc(2), y + sc(compact::cur().nav_head)), ink, DT_CENTER);
 }
 
-pub fn nav_init(h: HWND) {
+/// Rebuilds the left-pane rows from the currently cached `DRIVES` and portable flag without probing any disk.
+pub(crate) fn nav_populate(h: HWND, drives: Vec<Drive>) {
     NAVWND.set(h as isize);
     NAVPINHOT.set(false);
     let mut v = vec![head(Section::Quick, pins::heading())];
@@ -77,7 +78,6 @@ pub fn nav_init(h: HWND) {
         v.push(NavItem { title: t!("Корзина", "Recycle Bin", ar: "سلة المحذوفات", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통", uk: "Кошик", pl: "Kosz").into(), path: PathBuf::from(crate::BIN), glyph: "\u{E74D}", cap: None, sec: None });
         v.push(NavItem { title: pc_label().into(), path: THIS_PC.into(), glyph: "\u{E7F4}", cap: None, sec: None });
     }
-    let drives = drive_inventory();
     v.push(head(Section::Drives, drives_label()));
     if !section_folded(Section::Drives) {
         v.extend(drives.iter().filter(|d| d.icon != SIID_DRIVENET).map(drive_item));
@@ -89,7 +89,7 @@ pub fn nav_init(h: HWND) {
         for d in wsl_distros() {
             v.push(NavItem { path: PathBuf::from(format!(r"\\wsl.localhost\{d}\")), title: d, glyph: "\u{E756}", cap: None, sec: None });
         }
-        if !crate::sh::portable_devices().is_empty() {
+        if has_portable_cached() {
             v.push(NavItem { title: crate::sh::PORTABLE.into(), path: PathBuf::from(crate::sh::PORTABLE), glyph: "\u{E8EA}", cap: None, sec: None }); // cell phone glyph
         }
         v.push(NavItem { title: t!("Подключить сетевой диск…", "Map network drive…", ar: "تعيين محرك أقراص الشبكة…", ja: "ネットワーク ドライブの割り当て…", pt: "Mapear unidade de rede…", zh: "映射网络驱动器…", es: "Conectar a unidad de red…", fr: "Connecter un lecteur réseau…", ko: "네트워크 드라이브 연결…", tw: "連線網路磁碟機…", uk: "Підключити мережевий диск…", de: "Netzlaufwerk verbinden…", pl: "Mapuj dysk sieciowy…").into(), path: PathBuf::from(MAPDRIVE), glyph: "\u{E710}", cap: None, sec: None });
@@ -99,6 +99,29 @@ pub fn nav_init(h: HWND) {
     nav_icons::ask_again();
     PIN_COUNT.set(pin_count);
     NAV.with_borrow_mut(|n| *n = v);
+}
+
+/// Initializes the left pane immediately using zero-blocking-disk mount info, then probes volume labels,
+/// free space, custom drive icons, and portable devices asynchronously on background workers.
+pub fn nav_init(h: HWND) {
+    nav_populate(h, drive_inventory_fast());
+    let main = unsafe { GetParent(h) };
+    if !main.is_null() {
+        request_all_drives_async(main, true);
+        schedule_portable_probe(main);
+    }
+}
+
+/// Rebuilds the left pane from cached drive info without triggering any disk/device re-probe
+/// (used when folding sections, toggling OneDrive/Favorites/Recent, or reflecting an async portable update).
+pub(crate) fn nav_rebuild() {
+    let h = NAVWND.get() as HWND;
+    if h.is_null() { return; }
+    cancel_nav_drag();
+    let drives = DRIVES.with_borrow_mut(std::mem::take);
+    let drives = if drives.is_empty() { drive_inventory_fast() } else { drives };
+    nav_populate(h, drives);
+    nav_dirty();
 }
 
 #[cfg(test)]

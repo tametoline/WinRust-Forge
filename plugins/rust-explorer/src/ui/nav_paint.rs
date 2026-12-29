@@ -287,7 +287,7 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(sec) = NAV.with_borrow(|n| n.get(i).and_then(|it| it.sec)) {
                     set_section_folded(sec, !section_folded(sec));
                     NAVHOT.set(-1);
-                    nav_refresh();
+                    nav_rebuild();
                 } else {
                     PRESS.set((5000 + i as i32, now()));
                     InvalidateRect(h, ptr::null(), 0);

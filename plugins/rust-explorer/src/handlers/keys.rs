@@ -95,6 +95,9 @@ pub(crate) unsafe fn handle_list_key(h: HWND, vk: u32, mods: u32) -> bool {
         jobs::cancel();
         return true;
     }
+    if vk == 0x1B && mods == 0 && !desk() && listing::cancel_loading(h) {
+        return true;
+    }
     if vk == 0x1B && mods == 0 && !desk() && ui::searching() && !ui::recent() {
         nav(h, true); // Esc closes the search, as in Explorer
         return true;

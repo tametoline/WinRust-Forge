@@ -317,6 +317,9 @@ pub(crate) unsafe fn icon_list_draw(cd: &NMLVCUSTOMDRAW) -> LRESULT {
             if !desk() && type_badges::on() { type_badges::draw_for(list, cd.nmcd.hdc, cr, clip, &items); }
             if !desk() { draw_label_dots_for(list, cd.nmcd.hdc, cr, clip, &items); }
             checks::draw_for(list, cd.nmcd.hdc, cr, clip, &items);
+            if !desk() && SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) == 0 && crate::listing::loading() {
+                super::paint_loading_empty(cd.nmcd.hdc, cr);
+            }
             if let Some(mr) = marquee_rect_for(list) { draw_marquee(cd.nmcd.hdc, cr, mr); }
             CDRF_DODEFAULT as isize
         }

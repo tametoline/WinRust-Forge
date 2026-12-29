@@ -10,7 +10,9 @@ use crate::*;
 mod popup;
 mod toast;
 
-pub(crate) use toast::unregister_toast;
+pub(crate) use toast::{
+    launch_update, parse_apply_uri, refresh_toast_if_registered, unregister_toast,
+};
 use popup::show_custom_popup;
 use toast::show_windows_toast;
 

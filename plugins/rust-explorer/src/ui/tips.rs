@@ -13,7 +13,11 @@ pub(crate) fn tip_text(k: i32) -> &'static str {
         BACK => t!("Назад", "Back", ar: "رجوع", ja: "戻る", pt: "Voltar", zh: "后退", es: "Atrás", de: "Zurück", fr: "Précédent", tr: "Geri", tw: "上一頁", uk: "Назад", pl: "Wstecz", cs: "Zpět", ko: "뒤로"),
         FWD => t!("Вперёд", "Forward", ar: "إلى الأمام", ja: "進む", pt: "Avançar", zh: "前进", es: "Adelante", de: "Vorwärts", fr: "Suivant", tr: "İleri", tw: "下一頁", uk: "Уперед", pl: "Dalej", cs: "Vpřed", ko: "앞으로"),
         UP => t!("Вверх", "Up", ar: "إلى الأعلى", ja: "上へ", pt: "Acima", zh: "向上一级", es: "Subir", de: "Nach oben", fr: "Monter", tr: "Yukarı", tw: "上一層", uk: "Угору", pl: "W górę", cs: "Nahoru", ko: "위로"),
-        RELOAD => t!("Обновить", "Refresh", ar: "التحديث", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理", uk: "Оновити", pl: "Odśwież", cs: "Aktualizovat", ko: "새로 고침"),
+        RELOAD => if crate::listing::loading_visual().is_some() {
+            t!("Отменить загрузку (Esc)", "Cancel loading (Esc)", ar: "إلغاء التحميل (Esc)", ja: "読み込みをキャンセル (Esc)", pt: "Cancelar carregamento (Esc)", zh: "取消加载 (Esc)", es: "Cancelar carga (Esc)", de: "Laden abbrechen (Esc)", fr: "Annuler le chargement (Échap)", tr: "Yüklemeyi iptal et (Esc)", tw: "取消載入 (Esc)", uk: "Скасувати завантаження (Esc)", pl: "Anuluj ładowanie (Esc)", cs: "Zrušit načítání (Esc)", ko: "불러오기 취소 (Esc)")
+        } else {
+            t!("Обновить", "Refresh", ar: "التحديث", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理", uk: "Оновити", pl: "Odśwież", cs: "Aktualizovat", ko: "새로 고침")
+        },
         NEW => new_label(),
         SORT => sort_label(),
         SEARCH => t!("Поиск", "Search", ar: "البحث", ja: "検索", pt: "Pesquisar", zh: "搜索", es: "Buscar", de: "Suchen", fr: "Rechercher", tr: "Ara", tw: "搜尋", uk: "Пошук", pl: "Szukaj", cs: "Hledat", ko: "검색"),

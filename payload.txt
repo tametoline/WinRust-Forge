@@ -1,4 +1,4 @@
-# WinRust-Forge payload: Rust Explorer + PhotoView + Media Player (official auto-update disabled).
+# WinRust-Forge payload: Rust Explorer + PhotoView + Media Player (with signed Forge auto-updater).
 rust-explorer.exe = target/release/rust-explorer.exe
 photoview.exe = target/release/photoview.exe
 player.exe = target/release/player.exe

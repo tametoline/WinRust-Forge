@@ -1,3 +1,4 @@
+use super::watch::mark_notified;
 use super::*;
 
 /// Leftovers of earlier swaps whose program has exited since.
@@ -61,14 +62,85 @@ fn already_running() -> String {
     t!("обновление уже выполняется", "autoupdate: already running", ar: "التحديث التلقائي: يعمل بالفعل", ja: "自動更新: 実行中です", pt: "autoupdate: já em execução", zh: "自动更新：正在运行", es: "actualización automática: ya está en ejecución", tw: "自動更新：正在執行中", uk: "автооновлення: уже виконується", de: "Auto-Update: läuft bereits", pl: "autoaktualizacja: już działa").into()
 }
 
-/// Official automatic updates are disabled in this custom build.
+/// Stage 2 invoked synchronously by a freshly swapped `WinRust.exe` so embedded plugins apply right away.
 pub(crate) fn autoupdate_apply() -> Result<String, String> {
-    Ok(i18n::install::official_updates_disabled_msg())
+    // The same lock as `autoupdate`: this swaps plugin exes and writes plugins.txt, so it must not race a check.
+    // Return Err on contention so a parent `run_self_apply()` does not treat a skipped Stage 2 as success.
+    let Some(_lock) = UpdateLock::acquire() else {
+        return Err(already_running());
+    };
+    let work = home().join(format!("update-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    let r = from_self(&work);
+    let _ = fs::remove_dir_all(&work);
+    sync_updater_presence(&self_exe());
+    if autoupdate_enabled() && PLUGINS.iter().any(|p| (p.installed)()) {
+        let _ = register_watch_task();
+    }
+    r
 }
 
-/// Official automatic updates are disabled in this custom build.
-pub(crate) fn autoupdate(_approved: Option<&str>) -> Result<String, String> {
-    Ok(i18n::install::official_updates_disabled_msg())
+/// `autoupdate`: one check. Each file is on its own: a failed download leaves the others updated and itself as it was.
+/// Only the version explicitly approved by the user may override the scheduled update preference.
+pub(crate) fn autoupdate(approved: Option<&str>) -> Result<String, String> {
+    if approved.is_none() && !autoupdate_enabled() {
+        return Ok(t!("автообновление отключено", "autoupdate: disabled", ar: "التحديث التلقائي: معطّل", ja: "自動更新: 無効", pt: "autoupdate: desativado", zh: "自动更新：已禁用", es: "autoupdate: desactivado", de: "autoupdate: deaktiviert", fr: "autoupdate : désactivé", tr: "autoupdate: devre dışı", tw: "自動更新：已停用", ko: "자동 업데이트: 사용 안 함", uk: "автооновлення: вимкнено", pl: "autoaktualizacja: wyłączona").into());
+    }
+    let Some(lock) = UpdateLock::acquire() else {
+        return Ok(already_running());
+    };
+    sweep();
+    let work = home().join(format!("update-{}", std::process::id())); // under Program Files: a normal user cannot swap a file between check and copy
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    let r = check(&work, approved);
+    let swapped_self = r.as_ref().is_ok_and(|m| m.contains("WinRust.exe"));
+    if swapped_self {
+        if let Ok(v) = fs::read_to_string(version_file()) {
+            sync_arp_version(&v);
+        }
+    }
+    let _ = fs::remove_dir_all(&work);
+    let plugins_pending = fs::read_to_string(version_file()).ok().is_some_and(|v| {
+        let v = v.trim();
+        !v.is_empty() && fs::read_to_string(home().join("plugins.txt")).ok().is_none_or(|p| p.trim() != v)
+    });
+    let own = match stage2_action(swapped_self, is_standalone_updater(), r.is_ok(), approved.is_some(), plugins_pending) {
+        Stage2::Child => {
+            // Release UpdateLock before invoking the newly swapped WinRust.exe: its `autoupdate apply` acquires the same mutex itself.
+            drop(lock);
+            run_self_apply()
+        }
+        // A failed manual check, or the standalone updater, which never overwrites plugins with its own payload.
+        Stage2::Skip => Ok(String::new()),
+        Stage2::InProcess => {
+            // The lock stays held here: `from_self` swaps plugin exes and writes plugins.txt.
+            let w2 = home().join(format!("update-self-{}", std::process::id()));
+            let _ = fs::create_dir_all(&w2);
+            let out = from_self(&w2);
+            let _ = fs::remove_dir_all(&w2);
+            out
+        }
+    };
+    for r in [&r, &own] {
+        match r {
+            Ok(m) if m.is_empty() => {}
+            Ok(m) => log(&format!("autoupdate: {m}")),
+            Err(e) => log(&tf!("autoupdate: ОШИБКА {e}", "autoupdate: ERROR {e}", ar: "التحديث التلقائي: خطأ {e}", ja: "自動更新: エラー {e}", pt: "autoupdate: ERRO {e}", zh: "autoupdate: 错误 {e}", es: "actualización automática: ERROR {e}", de: "autoupdate: FEHLER {e}", fr: "mise à jour automatique : ERREUR {e}", tr: "autoupdate: HATA {e}", tw: "autoupdate：錯誤 {e}", uk: "autoupdate: ПОМИЛКА {e}", pl: "autoaktualizacja: BŁĄD {e}")),
+        }
+    }
+    let outcome = combine_outcomes(r, own);
+    if outcome.is_ok() {
+        if approved.is_some() {
+            mark_notified(&tracked_version()); // the person has just updated: no popup about the same version
+        }
+        sync_updater_presence(&self_exe());
+        save_state(None, outcome.as_deref().unwrap_or("Up to date"));
+    } else if let Err(e) = &outcome {
+        save_state(None, &i18n::install::friendly_update_error(e));
+    }
+    outcome
 }
 
 /// The Spotify widget next to the user's own files: looked at and replaced with the user's rights, never with ours. True: it was

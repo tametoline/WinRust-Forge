@@ -86,6 +86,7 @@ pub(super) fn open_path(h: HWND, p: PathBuf) {
     let request = wm::NETWORK_NAV.bump();
     let (server, share) = (unc_server(&p), unc_share(&p));
     if server.is_some() || share.is_some() {
+        listing::begin_net_loading(h, request, p.clone());
         let hw = h as usize; // HWND is not Send
         std::thread::spawn(move || {
             if !wm::NETWORK_NAV.is_live(request) { return; }
@@ -99,11 +100,10 @@ pub(super) fn open_path(h: HWND, p: PathBuf) {
             };
             let _ = wm::NET.post(hw as isize, (request, p, result));
         });
-    } else if p.is_absolute() && !remote(&p) && p.is_file() && zipx::split_zip(&p).is_none() {
-        unsafe { activate(h, p, false) }; // a file's path opens the file, as in Explorer
-    // a full path is no command: `go` reads it on a worker, asking here would freeze the window on a mapped drive that is offline
+    // Full paths (drives, folders, or typed file paths) are verified on the reader worker so a sleeping HDD or offline
+    // mapped drive never stalls the UI thread on `is_file()`.
     } else if p.is_absolute() || no_folder(&p) || is_bin(&p) || sh::is_portable(&p) || zipx::split_zip(&p).is_some() {
-        go(h, p);
+        listing::go_or_open(h, p);
     } else if !run_address_cmd(h, &p.to_string_lossy(), &cur_dir()) { go(h, typed::missing(p, &cur_dir())); }
 }
 

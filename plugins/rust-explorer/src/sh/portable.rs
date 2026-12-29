@@ -108,6 +108,21 @@ fn shell_enumeration_keeps_partial_batches_and_restarts_on_failure() {
     }
 }
 
+/// Thread-safe probe of whether any portable (MTP/PTP) device is currently attached under This PC.
+/// Safe to run on a background STA thread without touching the UI thread's `ITEMS` cache.
+pub fn has_portable_devices() -> bool {
+    unsafe {
+        let Ok(pc) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, None) else { return false };
+        children(&pc).unwrap_or_default().iter().any(|it| {
+            use windows::Win32::System::SystemServices::{SFGAO_FILESYSANCESTOR, SFGAO_FILESYSTEM, SFGAO_FOLDER};
+            let Ok(a) = it.GetAttributes(SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_FILESYSANCESTOR) else { return false };
+            if a.0 & SFGAO_FOLDER.0 == 0 || a.0 & (SFGAO_FILESYSTEM.0 | SFGAO_FILESYSANCESTOR.0) != 0 { return false; }
+            name_of(it, SIGDN_DESKTOPABSOLUTEPARSING).is_some_and(|p| p.contains(r"\\?\"))
+                && name_of(it, SIGDN_NORMALDISPLAY).is_some()
+        })
+    }
+}
+
 /// The devices under This PC that are not drives (no file-system path): phones, cameras, media players.
 pub fn portable_devices() -> Vec<String> {
     unsafe {

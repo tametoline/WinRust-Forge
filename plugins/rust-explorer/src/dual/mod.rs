@@ -1189,9 +1189,41 @@ pub(crate) unsafe fn on_tab_moved(h: HWND, from: usize, to: usize) {
     }
 }
 
-/// Refreshes the inactive partner pane's rows in-place (called after file operations complete or periodic poll).
-pub(crate) unsafe fn refresh_partner(h: HWND, force: bool) {
+/// Current directory of the inactive dual-pane partner, when dual-pane mode is visible and loaded.
+pub(crate) fn partner_dir() -> Option<PathBuf> {
     if !is_visible() {
+        return None;
+    }
+    DUAL.with(|c| {
+        c.try_borrow().ok().and_then(|d| {
+            let p = d.partner.as_ref()?;
+            (p.loaded && !p.dir.as_os_str().is_empty()).then(|| p.dir.clone())
+        })
+    })
+}
+
+/// Snapshot produced off the UI thread for the inactive dual-pane folder.
+pub(crate) struct PartnerSnapshot {
+    dir: PathBuf,
+    seen: Option<SystemTime>,
+    rows: Vec<Row>,
+}
+
+struct PartnerPollJob {
+    hw: isize,
+    dir: PathBuf,
+    prev_seen: Option<SystemTime>,
+    sort: (usize, bool),
+    force: bool,
+}
+
+/// Schedules an asynchronous refresh of the inactive partner pane off the UI thread so periodic timer 11 ticks
+/// never block on a sleeping HDD or slow drive shown in the inactive half.
+pub(crate) unsafe fn refresh_partner(h: HWND, force: bool) {
+    use std::sync::{Mutex, atomic::AtomicBool, mpsc::{SyncSender, TrySendError, sync_channel}};
+    static PARTNER_BUSY: AtomicBool = AtomicBool::new(false);
+    static TX: Mutex<Option<SyncSender<PartnerPollJob>>> = Mutex::new(None);
+    if !is_visible() || h.is_null() {
         return;
     }
     let info = DUAL.with(|c| {
@@ -1200,21 +1232,70 @@ pub(crate) unsafe fn refresh_partner(h: HWND, force: bool) {
             if !p.loaded || p.dir.as_os_str().is_empty() {
                 return None;
             }
-            Some((p.dir.clone(), p.seen_change, p.sort_col, p.sort_asc, p.list, p.grouped_icons))
+            Some((p.dir.clone(), p.seen_change, p.sort_col, p.sort_asc, p.list))
         })
     });
-    let Some((dir, prev_seen, sort_col, sort_asc, plist, grouped)) = info else { return };
-    if no_folder(&dir) || sh::is_portable(&dir) || zipx::split_zip(&dir).is_some() {
+    let Some((dir, prev_seen, sort_col, sort_asc, plist)) = info else { return };
+    if no_folder(&dir) || sh::is_portable(&dir) || zipx::split_zip(&dir).is_some() || listing::in_use(plist) {
         return;
     }
-    let now_seen = changed_at(&dir);
-    if !force && now_seen == prev_seen {
+    if PARTNER_BUSY.swap(true, Relaxed) {
         return;
     }
+    let job = PartnerPollJob { hw: h as isize, dir, prev_seen, sort: (sort_col, sort_asc), force };
+    let Ok(mut slot) = TX.lock() else {
+        PARTNER_BUSY.store(false, Relaxed);
+        return;
+    };
+    if slot.is_none() {
+        let (tx, rx) = sync_channel::<PartnerPollJob>(1);
+        if std::thread::Builder::new().name("partner-poll".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                struct Reset<'a>(&'a AtomicBool);
+                impl Drop for Reset<'_> { fn drop(&mut self) { self.0.store(false, Relaxed); } }
+                let _reset = Reset(&PARTNER_BUSY);
+                let now_seen = changed_at(&job.dir);
+                if !job.force && now_seen == job.prev_seen {
+                    continue;
+                }
+                let Some(rows) = listing::rows_of_dir(&job.dir, job.sort) else { continue };
+                let _ = wm::PARTNER_REFRESH.post(job.hw, PartnerSnapshot { dir: job.dir, seen: now_seen, rows });
+            }
+        }).is_ok() {
+            *slot = Some(tx);
+        } else {
+            PARTNER_BUSY.store(false, Relaxed);
+            return;
+        }
+    }
+    if let Some(tx) = slot.as_ref() {
+        match tx.try_send(job) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => { PARTNER_BUSY.store(false, Relaxed); }
+            Err(TrySendError::Disconnected(_)) => { *slot = None; PARTNER_BUSY.store(false, Relaxed); }
+        }
+    }
+}
+
+/// Applies an asynchronously polled partner snapshot to the inactive dual-pane list on the UI thread.
+pub(crate) unsafe fn apply_partner_refresh(h: HWND, snap: PartnerSnapshot) {
+    if !is_visible() {
+        return;
+    }
+    let info = DUAL.with(|c| {
+        c.try_borrow().ok().and_then(|d| {
+            let p = d.partner.as_ref()?;
+            if !p.loaded || p.dir != snap.dir {
+                return None;
+            }
+            Some((p.list, p.grouped_icons, p.collapsed.clone()))
+        })
+    });
+    let Some((plist, grouped, collapsed)) = info else { return };
     if listing::in_use(plist) {
         return;
     }
-    let Some(mut fresh) = listing::rows_of_dir(&dir, (sort_col, sort_asc)) else { return };
+    let PartnerSnapshot { dir, seen: now_seen, rows: mut fresh } = snap;
     let by = if is_home(&dir) || this_pc(&dir) { None } else { listing::group_for_dir(&dir) };
     let groups = if is_home(&dir) {
         home::group_titles()
@@ -1223,12 +1304,6 @@ pub(crate) unsafe fn refresh_partner(h: HWND, force: bool) {
     } else {
         listing::group_titles(&fresh, by)
     };
-    let collapsed = DUAL.with_borrow(|d| {
-        d.partner
-            .as_ref()
-            .map(|p| p.collapsed.clone())
-            .unwrap_or_default()
-    });
     let hidden = if grouped {
         vec![]
     } else {

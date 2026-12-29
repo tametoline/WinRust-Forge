@@ -173,7 +173,13 @@ pub(super) unsafe fn on_ui(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
             4 => nav(h, true),
             5 => nav(h, false),
             6 => { if let Some(p) = up_target(&cur_dir()) { go(h, p) } }
-            7 => { clear_shares(); forget_sizes(); rowicons::refresh_types(); gdrive::refresh(); thumbicons::clear_cache(); listing::pictures::clear_caches(); ui::nav_refresh(); if ui::recent() { show_recent(h) } else { reload_kept(h) } }
+            7 => {
+                if listing::loading_visual().is_some() {
+                    listing::cancel_loading(h);
+                } else {
+                    clear_shares(); forget_sizes(); rowicons::refresh_types(); gdrive::refresh(); thumbicons::clear_cache(); listing::pictures::clear_caches(); ui::nav_refresh(); if ui::recent() { show_recent(h) } else { reload_kept(h) }
+                }
+            }
             8 => viewmode::drop_down(h),
             9 => search_focus(),
             10..=14 => {

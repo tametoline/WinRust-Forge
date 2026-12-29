@@ -11,15 +11,16 @@ mod manifest;
 mod schedule;
 mod swap;
 pub(crate) use swap::target_files;
-use engine::{ReleaseTransport, apply_targets, needs_update, place_own};
-use i18n::install::{ARP_KEY as ARP, home, self_exe, version_file};
-use manifest::sha256_hex;
+use engine::{ReleaseConfig, ReleaseTransport, apply_targets, available_version, check_release, combine_outcomes, needs_update, place_own};
+use i18n::install::{ARP_KEY as ARP, autoupdate_enabled, home, self_exe, version_file};
+use manifest::{marker_outdated, sha256_hex, ver};
 
 /// The owner's ed25519 public key (`winrust-sign keygen`). The private half never enters the repository.
 const KEY: &str = include_str!("../../update-key.pub");
 pub(crate) const BASE: &str = i18n::install::RELEASE_BASE;
 const TASK: &str = "WinRust-update";
-const UPDATER_LNK: &str = "WinRust Updater";
+const UPDATER_LNK: &str = "WinRust-Forge Updater";
+const LEGACY_UPDATER_LNK: &str = "WinRust Updater";
 
 mod apply;
 mod locks;
@@ -28,13 +29,19 @@ mod release_targets;
 mod stage2;
 mod watch;
 
+use apply::*;
+use locks::*;
+use settings::*;
 use release_targets::*;
+use stage2::*;
+use watch::*;
 
 pub(crate) use apply::{autoupdate, autoupdate_apply};
 pub(crate) use settings::{
-    manual_check, probe_latest, set_autoupdate, set_notify_only, tracked_version, updater_sync,
+    apply_update_mode, manual_check, probe_latest, set_autoupdate, set_notify_only,
+    sync_updater_presence, tracked_version, updater_sync,
 };
 pub(crate) use release_targets::StaleCheck;
 pub(crate) use watch::{
-    autoupdate_watch, current, internet_online, NOTIFY_SUPPRESSED,
+    NEWER, autoupdate_watch, current, internet_online, look_for_update, NOTIFY_SUPPRESSED,
 };

@@ -41,9 +41,14 @@ pub(crate) fn wide_link_box() -> Box4 {
     [PAD, LINK_T, lang_box()[0] - 10.0, LINK_T + LINK_H]
 }
 
-/// "New version v0.6.0" after the version.
+/// Clickable current update mode link in the footer (`更新: 通知のみ ▾`).
+pub(crate) fn update_pref_box() -> Box4 {
+    [PAD + 148.0, UP_T, PAD + 310.0, UP_T + LINK_H]
+}
+
+/// "New version v1.2.5 ›" after the update mode link.
 pub(crate) fn update_box() -> Box4 {
-    [PAD + 130.0, UP_T, lang_box()[0] - 10.0, UP_T + LINK_H]
+    [PAD + 318.0, UP_T, lang_box()[0] - 10.0, UP_T + LINK_H]
 }
 
 thread_local! { pub(crate) static SHOW_DEFAULT: Cell<Option<bool>> = const { Cell::new(None) }; } // computed once per job

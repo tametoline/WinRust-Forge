@@ -8,10 +8,11 @@ pub(crate) fn current() -> &'static str {
     concat!("v", env!("CARGO_PKG_VERSION"))
 }
 
-/// Official update checks are disabled in this custom build.
+/// Asks GitHub for the latest signed manifest (only to compare versions, nothing is installed); remembers a newer one in `NEWER`.
 pub(crate) fn look_for_update() -> Option<String> {
-    *NEWER.lock().unwrap() = None;
-    None
+    let r = probe().ok().flatten();
+    *NEWER.lock().unwrap() = r.clone();
+    r
 }
 
 pub(super) fn now_secs() -> u64 {
@@ -39,9 +40,27 @@ pub(super) fn save_state(latest: Option<&str>, note: &str) {
 }
 
 
-/// Official background auto-updates are disabled in this custom build.
+/// One background check (`WinRust.exe autoupdate watch`, started every hour by the WinRust-update task): no window, no tray icon.
 pub(crate) fn autoupdate_watch() -> Result<String, String> {
-    Ok(i18n::install::official_updates_disabled_msg())
+    crate::install::purge_old_quarantine();
+    if !autoupdate_enabled() {
+        return Ok(t!("автообновление отключено", "autoupdate: disabled", ar: "التحديث التلقائي: معطّل", ja: "自動更新: 無効", pt: "autoupdate: desativado", zh: "自动更新：已禁用", es: "autoupdate: desactivado", de: "autoupdate: deaktiviert", fr: "autoupdate : désactivé", tr: "autoupdate: devre dışı", tw: "自動更新：已停用", ko: "자동 업데이트: 사용 안 함", uk: "автооновлення: вимкнено", pl: "autoaktualizacja: wyłączona").into());
+    }
+    if !internet_online() {
+        return Ok("autoupdate watch: offline".into()); // the task only knows that some network is up
+    }
+    if i18n::install::notify_only_enabled() {
+        if let Some(v) = probe_latest().inspect_err(|e| log(&format!("autoupdate watch: {e}")))? {
+            remind(&v, Some(schedule::AGAIN));
+        }
+        return Ok(String::new());
+    }
+    // Silent background apply when Auto-install mode is selected.
+    let r = autoupdate(None);
+    if r.is_ok() && !i18n::install::stale_components(&i18n::install::installed_components()).is_empty() {
+        remind(&tracked_version(), None); // programs still run their old copy until they are restarted
+    }
+    r
 }
 
 fn notified_file() -> PathBuf {

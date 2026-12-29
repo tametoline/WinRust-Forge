@@ -154,14 +154,18 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                         Some((crate::exact::row_path(&st.dir, &r.name), r.dir))
                     });
                     if let Some((path, is_dir)) = candidate {
-                        let dir = if is_dir {
-                            Some(path)
+                        if is_dir {
+                            tab_open(path);
                         } else if is_lnk(&path) {
-                            link_target(&path).filter(|t| t.is_dir())
-                        } else {
-                            None
-                        };
-                        if let Some(d) = dir { tab_open(d); }
+                            // Resolve shortcut targets off the UI thread so a shortcut to a sleeping HDD never stalls.
+                            let hw = h as isize;
+                            let _ = std::thread::Builder::new().name("lnk-tab".into()).spawn(move || {
+                                let _com = actions::ComGuard::init_sta();
+                                if let Some(d) = link_target(&path).filter(|t| t.is_dir()) {
+                                    let _ = wm::ROWS.post(hw, listing::Answer::OpenBgTab(d));
+                                }
+                            });
+                        }
                     }
                 }
                 0
@@ -308,9 +312,12 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
             WM_RETRY => { retry_rename(h); 0 }
             WM_RENAMED => { show_renamed(wm::RENAMED.take(wp)); 0 }
             wm::WM_ROWS => { listing::answered(h, wm::ROWS.take(wp)); 0 }
+            wm::WM_DRIVES => { ui::apply_drive_update(h, wm::DRIVES_UPDATE.take(wp)); 0 }
+            wm::WM_PARTNER_REFRESH => { dual::apply_partner_refresh(h, wm::PARTNER_REFRESH.take(wp)); 0 }
             WM_SELECT => { select_row(&wm::SELECT.take(wp)); 0 }
             WM_NET => {
                 let (request, p, result) = wm::NET.take(wp);
+                listing::finish_net_loading(h, request);
                 if !wm::NETWORK_NAV.is_live(request) { return 0; }
                 match result {
                     Ok(()) => go(h, p),
@@ -333,6 +340,8 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                 actions::finish_job_transfer(h, done.id, done.err.is_none() && !done.cancelled);
                 show_pasted(h);
                 dual::refresh_partner(h, true);
+                ui::request_drive_capacity_async(h, &cur_dir());
+                if let Some(pdir) = dual::partner_dir() { ui::request_drive_capacity_async(h, &pdir); }
                 ui::status_dirty(h);
                 if let Some(e) = done.err { MessageBoxW(h, w(&e).as_ptr(), w("WinRust Explorer").as_ptr(), MB_ICONWARNING); }
                 if let Some(seq) = done.cut { actions::cut_arrived(seq); }

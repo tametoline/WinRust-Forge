@@ -441,11 +441,13 @@ pub(crate) unsafe fn paint_chrome(hwnd: HWND) {
     }
 
     // toolbar buttons
+    let load_vis = crate::listing::loading_visual().is_some();
     SelectObject(dc, f_glyph);
-    for (k, r, g, enabled) in [(BACK, l.back, "\u{E72B}", can_back), (FWD, l.fwd, "\u{E72A}", can_fwd), (UP, l.up, "\u{E74A}", true), (RELOAD, l.reload, "\u{E72C}", true), (SEARCH, l.search, "\u{E721}", true), (VIEW, l.view, if thumbs { "\u{E80A}" } else { "\u{E8FD}" }, true), (MORE, l.more, "\u{E712}", true)] {
+    for (k, r, g, enabled) in [(BACK, l.back, "\u{E72B}", can_back), (FWD, l.fwd, "\u{E72A}", can_fwd), (UP, l.up, "\u{E74A}", true), (RELOAD, l.reload, if load_vis { "\u{E711}" } else { "\u{E72C}" }, true), (SEARCH, l.search, "\u{E721}", true), (VIEW, l.view, if thumbs { "\u{E80A}" } else { "\u{E8FD}" }, true), (MORE, l.more, "\u{E712}", true)] {
         if r.right <= r.left { continue; }
         if enabled { glow(dc, k, r, pal().bg, pal().hover, sc(8), hot == k); }
-        text(dc, g, r, if enabled { pal().text } else { off() }, DT_CENTER);
+        let ink = if !enabled { off() } else if k == RELOAD && load_vis { pal().accent } else { pal().text };
+        text(dc, g, r, ink, DT_CENTER);
     }
     // the details pane toggle: lit while the pane is shown
     if l.side.right > l.side.left {
@@ -562,6 +564,25 @@ pub(crate) unsafe fn paint_chrome(hwnd: HWND) {
     }
     CRUMBS.set(crumbs);
 
+    // Indeterminate Fluent progress bar along the bottom edge of the address pill during slow loads (>= 120ms)
+    if let Some((_, elapsed)) = crate::listing::loading_visual() {
+        BUSY.set(true);
+        let bar_h = sc(3).max(2);
+        let pad_x = sc(12);
+        let track_l = l.pill.left + pad_x;
+        let track_r = l.pill.right - pad_x;
+        let track_w = track_r - track_l;
+        if track_w > sc(24) {
+            let bar_y = l.pill.bottom - bar_h - sc(1).max(1);
+            fill(dc, rc(track_l, bar_y, track_r, bar_y + bar_h), mix(pill(), pal().accent, 0.20), bar_h);
+            let phase = (elapsed.as_secs_f32() % 1.5) / 1.5;
+            let (seg_l, seg_r) = loading_bar_span(track_l, track_w, phase);
+            if seg_r > seg_l {
+                fill(dc, rc(seg_l, bar_y, seg_r, bar_y + bar_h), pal().accent, bar_h);
+            }
+        }
+    }
+
     fill(dc, rc(0, cr.bottom - 1, cr.right, cr.bottom), pal().line, 0); // hairline under the chrome
     FRAME.with(|f| f.show(wdc, &cr));
     SelectObject(dc, of);
@@ -598,6 +619,21 @@ pub(super) fn inactive_tab_dividers(
     out
 }
 
+/// Computes the `(left, right)` pixel span of the Fluent indeterminate loading bar for a cyclic `phase` in `0.0..1.0`.
+pub(super) fn loading_bar_span(track_l: i32, track_w: i32, phase: f32) -> (i32, i32) {
+    if track_w <= 0 {
+        return (track_l, track_l);
+    }
+    let p = phase.clamp(0.0, 1.0);
+    let pi = std::f32::consts::PI;
+    let u = 0.5 - 0.5 * (p * pi).cos();
+    let center = -0.18 + 1.36 * u;
+    let half = 0.08 + 0.12 * (p * pi).sin();
+    let l = track_l + ((center - half).clamp(0.0, 1.0) * track_w as f32).round() as i32;
+    let r = track_l + ((center + half).clamp(0.0, 1.0) * track_w as f32).round() as i32;
+    (l, r.max(l))
+}
+
 #[cfg(test)]
 mod divider_tests {
     use super::*;
@@ -625,5 +661,19 @@ mod divider_tests {
         // Skip pinned-block boundary pair (already painted separately).
         let divs_skip = inactive_tab_dividers(&tabs, plus, |i| i != 2, Some((0, 1)));
         assert!(divs_skip.is_empty());
+    }
+
+    #[test]
+    fn loading_bar_span_glides_cleanly_within_track_bounds() {
+        let (l0, r0) = loading_bar_span(100, 400, 0.0);
+        assert_eq!((l0, r0), (100, 100), "starts collapsed at left edge");
+        let (lm, rm) = loading_bar_span(100, 400, 0.5);
+        assert!(lm > 100 && rm < 500 && rm - lm >= 140, "centered mid-flight: ({lm}, {rm})");
+        let (l1, r1) = loading_bar_span(100, 400, 1.0);
+        assert_eq!((l1, r1), (500, 500), "exits collapsed at right edge");
+        for step in 0..=20 {
+            let (a, b) = loading_bar_span(100, 400, step as f32 / 20.0);
+            assert!(a >= 100 && b <= 500 && b >= a);
+        }
     }
 }

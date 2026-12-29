@@ -2,6 +2,8 @@
 use super::*;
 use super::nav_pins::NAV;
 use std::cell::{Cell, RefCell};
+use std::sync::{Mutex, OnceLock, atomic::{AtomicBool, AtomicU32}};
+use std::time::{Duration, Instant};
 
 /// The installed Linux distributions, from the registry: asking the \\wsl.localhost share would start them.
 pub(crate) fn wsl_distros() -> Vec<String> {
@@ -23,13 +25,91 @@ pub(crate) fn wsl_distros() -> Vec<String> {
 
 pub(crate) struct Drive { pub(crate) root: String, pub(crate) title: String, pub(crate) kind: &'static str, pub(crate) cap: Option<(u64, u64)>, pub(crate) icon: SHSTOCKICONID, pub(crate) sys: i32 } // sys: the row's icon in the system image list (the drive's own, else the stock one), -1 = none
 
-thread_local! { pub(crate) static DRIVES: RefCell<Vec<Drive>> = const { RefCell::new(Vec::new()) }; }
+/// Background update posted back to the UI thread via `wm::DRIVES_UPDATE`.
+pub(crate) enum DriveUpdate {
+    /// Volume label, free/total bytes, and shell icon for a single drive (queried off the UI thread).
+    Meta {
+        root: String,
+        label: Option<String>,
+        cap: Option<(u64, u64)>,
+        sys: Option<i32>,
+    },
+    /// Whether any portable MTP/PTP device is attached (queried off the UI thread).
+    Portable(bool),
+}
 
-pub(crate) fn drive_inventory() -> Vec<Drive> {
-    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+#[derive(Clone)]
+struct CachedDrive {
+    label: Option<String>,
+    cap: Option<(u64, u64)>,
+    sys: Option<i32>,
+}
+
+/// Process-wide cache of previously probed drive metadata so instant UI rebuilds never block on sleeping HDDs.
+static DRIVE_CACHE: OnceLock<Mutex<HashMap<String, CachedDrive>>> = OnceLock::new();
+/// One bit per drive letter `A..Z` currently being probed on a worker thread (prevents piling threads on a hung USB disk).
+static IN_FLIGHT_DRIVES: AtomicU32 = AtomicU32::new(0);
+/// Prevents overlapping portable-device COM probes.
+static PORTABLE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// Last asynchronously observed portable-device presence.
+static HAS_PORTABLE: AtomicBool = AtomicBool::new(false);
+
+const ACTIVE_CAP_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const THIS_PC_CAP_POLL_INTERVAL: Duration = Duration::from_secs(15);
+
+thread_local! {
+    pub(crate) static DRIVES: RefCell<Vec<Drive>> = const { RefCell::new(Vec::new()) };
+    static LAST_ACTIVE_CAP_POLL: Cell<Option<Instant>> = const { Cell::new(None) };
+    static LAST_PC_CAP_POLL: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+fn drive_cache() -> &'static Mutex<HashMap<String, CachedDrive>> {
+    DRIVE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn has_portable_cached() -> bool {
+    HAS_PORTABLE.load(Relaxed)
+}
+
+fn drive_bit(root: &str) -> Option<u32> {
+    let b = root.as_bytes().first().copied()?.to_ascii_uppercase();
+    b.is_ascii_uppercase().then(|| 1u32 << (b - b'A'))
+}
+
+fn format_drive_title(kind: &str, root: &str, label: Option<&str>) -> String {
+    let letter = root.as_bytes().first().copied().map(|b| (b as char).to_ascii_uppercase()).unwrap_or('?');
+    let name = match label {
+        Some(l) if !l.is_empty() => l,
+        _ => kind,
+    };
+    format!("{name} ({letter}:)")
+}
+
+/// Extracts the drive root (`"C:\\"`) from an absolute local path, or `None` for virtual/UNC paths.
+pub(crate) fn drive_root_of(dir: &Path) -> Option<String> {
+    let s = dir.to_string_lossy();
+    let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!("{}:\\", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+/// Zero-blocking-disk drive list built purely from kernel mount masks, cached metadata, and stock icons.
+/// Safe to call on the UI thread at startup, on `WM_DEVICECHANGE`, and when rebuilding the sidebar; real
+/// volume labels, capacities, and custom icons arrive asynchronously via `request_all_drives_async`.
+pub(crate) fn drive_inventory_fast() -> Vec<Drive> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
     let mut drives = Vec::new();
+    let cache_snap = drive_cache().lock().ok().map(|m| m.clone()).unwrap_or_default();
+    let mask = unsafe { GetLogicalDrives() };
+    // Prune unmounted drive letters from the cache so re-inserted media does not keep stale labels/capacities.
+    if let Ok(mut cache) = drive_cache().lock() {
+        cache.retain(|root, _| drive_bit(root).is_some_and(|b| mask & b != 0));
+    }
     unsafe {
-        let mask = GetLogicalDrives();
         for i in 0..26u32 {
             if mask & (1 << i) == 0 { continue; }
             let letter = (b'A' + i as u8) as char;
@@ -43,33 +123,240 @@ pub(crate) fn drive_inventory() -> Vec<Drive> {
                 6 => (t!("RAM-диск", "RAM disk", ar: "قرص RAM", ja: "RAM ディスク", pt: "Disco RAM", zh: "内存盘", es: "Disco RAM", tw: "RAM 磁碟", uk: "RAM-диск", fr: "Disque RAM", de: "RAM-Datenträger", tr: "RAM diski", pl: "Dysk RAM"), SIID_DRIVEFIXED),
                 _ => continue,
             };
-            // Do not query a network share's metadata: an unavailable share can stall the UI.
-            let mut label = [0u16; 64];
-            let mut cap = None;
-            if icon != SIID_DRIVENET && GetVolumeInformationW(path.as_ptr(), label.as_mut_ptr(), label.len() as u32,
-                ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0) != 0
-            {
-                cap = capacity(&root);
-            }
-            let mut label = wstr(label.as_ptr());
             if icon == SIID_DRIVENET {
                 // the local redirector's table, not the server: a dead share answers at once (#1109)
                 let (local, mut remote) = (w(&format!("{letter}:")), [0u16; 300]);
                 let mut len = remote.len() as u32;
+                let mut label = String::new();
                 if windows_sys::Win32::NetworkManagement::WNet::WNetGetConnectionW(local.as_ptr(), remote.as_mut_ptr(), &mut len) == 0 {
                     let remote = wstr(remote.as_ptr());
                     label = share_label(&remote).or_else(|| share_title(&remote)).unwrap_or_default();
                 }
+                let title = format_drive_title(kind, &root, Some(&label));
+                let sys = stock_icon(icon);
+                drives.push(Drive { root, title, kind, cap: None, icon, sys });
+                continue;
             }
-            let name = if label.is_empty() { kind } else { &label };
-            // The drive's own icon, as Explorer shows it (Windows logo on the system drive, Google Drive, a stick's autorun icon).
-            // A network drive keeps the stock icon: asking the shell about a dead share can stall the UI.
-            let sys = if icon == SIID_DRIVENET { -1 } else { own_icon(&path) };
-            let sys = if sys >= 0 { sys } else { stock_icon(icon) };
-            drives.push(Drive { root, title: format!("{name} ({letter}:)"), kind, cap, icon, sys });
+            let cached = cache_snap.get(&root);
+            let title = format_drive_title(kind, &root, cached.and_then(|c| c.label.as_deref()));
+            let cap = cached.and_then(|c| c.cap);
+            let sys = cached.and_then(|c| c.sys).filter(|&i| i >= 0).unwrap_or_else(|| stock_icon(icon));
+            drives.push(Drive { root, title, kind, cap, icon, sys });
         }
     }
     drives
+}
+
+struct DriveProbeGuard(u32);
+impl Drop for DriveProbeGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_DRIVES.fetch_and(!self.0, Relaxed);
+    }
+}
+
+/// Probes a single non-network drive on its own background worker thread so a sleeping or stalling HDD never
+/// blocks the UI thread or delays fast SSDs. Duplicate probes for the same letter are dropped while in flight.
+fn spawn_drive_probe(h: HWND, root: String, full_meta: bool) {
+    if h.is_null() { return; }
+    let Some(bit) = drive_bit(&root) else { return };
+    if IN_FLIGHT_DRIVES.fetch_or(bit, Relaxed) & bit != 0 {
+        return; // a probe for this exact drive letter is already running (e.g. spinning up)
+    }
+    let hw = h as isize;
+    let res = std::thread::Builder::new()
+        .name(format!("drive-probe-{}", &root[..1]))
+        .spawn(move || {
+            let _guard = DriveProbeGuard(bit);
+            use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+            let (label, cap, sys) = if full_meta {
+                let _com = unsafe { crate::actions::ComGuard::init_sta() };
+                let path = w(&root);
+                let mut vol_buf = [0u16; 64];
+                let vol_ok = unsafe {
+                    GetVolumeInformationW(
+                        path.as_ptr(),
+                        vol_buf.as_mut_ptr(),
+                        vol_buf.len() as u32,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        0,
+                    ) != 0
+                };
+                let (label, cap) = if vol_ok {
+                    (Some(wstr(vol_buf.as_ptr())), capacity(&root))
+                } else {
+                    (None, None)
+                };
+                let sys = Some(own_icon(&path)).filter(|&i| i >= 0);
+                (label, cap, sys)
+            } else {
+                (None, capacity(&root), None)
+            };
+            if let Ok(mut cache) = drive_cache().lock() {
+                let entry = cache.entry(root.clone()).or_insert(CachedDrive { label: None, cap: None, sys: None });
+                if label.is_some() { entry.label = label.clone(); }
+                if cap.is_some() { entry.cap = cap; }
+                if sys.is_some() { entry.sys = sys; }
+            }
+            let _ = wm::DRIVES_UPDATE.post(hw, DriveUpdate::Meta { root, label, cap, sys });
+        });
+    if res.is_err() {
+        IN_FLIGHT_DRIVES.fetch_and(!bit, Relaxed);
+    }
+}
+
+/// Schedules background probes for all mounted non-network drives (parallel per letter, deduplicated).
+pub(crate) fn request_all_drives_async(h: HWND, full_meta: bool) {
+    if h.is_null() { return; }
+    let roots: Vec<String> = DRIVES.with_borrow(|drives| {
+        drives
+            .iter()
+            .filter(|d| d.icon != SIID_DRIVENET && (full_meta || d.cap.is_some()))
+            .map(|d| d.root.clone())
+            .collect()
+    });
+    for root in roots {
+        spawn_drive_probe(h, root, full_meta);
+    }
+}
+
+/// Schedules an async capacity-only probe for the single local drive containing `dir` (never pokes other HDDs).
+pub(crate) fn request_drive_capacity_async(h: HWND, dir: &Path) {
+    if h.is_null() { return; }
+    let Some(root) = drive_root_of(dir) else { return };
+    let local = DRIVES.with_borrow(|drives| {
+        drives.iter().any(|d| d.root.eq_ignore_ascii_case(&root) && d.icon != SIID_DRIVENET)
+    });
+    if local {
+        spawn_drive_probe(h, root, false);
+    }
+}
+
+/// Periodically schedules async free-space refreshes without waking idle/sleeping HDDs:
+/// - On `This PC`, refreshes all drives every 15s (off the UI thread).
+/// - In normal folders, refreshes ONLY the active drive (and dual-pane partner drive) every 5s.
+pub(crate) fn poll_capacity_async(h: HWND, dir: &Path, partner_dir: Option<&Path>, on_this_pc: bool) {
+    if h.is_null() { return; }
+    let now = Instant::now();
+    if on_this_pc {
+        if LAST_PC_CAP_POLL.get().is_none_or(|t| now.duration_since(t) >= THIS_PC_CAP_POLL_INTERVAL) {
+            LAST_PC_CAP_POLL.set(Some(now));
+            request_all_drives_async(h, false);
+        }
+        return;
+    }
+    if LAST_ACTIVE_CAP_POLL.get().is_none_or(|t| now.duration_since(t) >= ACTIVE_CAP_POLL_INTERVAL) {
+        LAST_ACTIVE_CAP_POLL.set(Some(now));
+        request_drive_capacity_async(h, dir);
+        if let Some(pdir) = partner_dir
+            && drive_root_of(pdir) != drive_root_of(dir)
+        {
+            request_drive_capacity_async(h, pdir);
+        }
+    }
+}
+
+/// Probes MTP/PTP portable devices on a background STA thread so startup and `WM_DEVICECHANGE` never block UI.
+pub(crate) fn schedule_portable_probe(h: HWND) {
+    if h.is_null() || PORTABLE_IN_FLIGHT.swap(true, Relaxed) { return; }
+    let hw = h as isize;
+    let res = std::thread::Builder::new()
+        .name("portable-probe".into())
+        .spawn(move || {
+            struct Guard;
+            impl Drop for Guard { fn drop(&mut self) { PORTABLE_IN_FLIGHT.store(false, Relaxed); } }
+            let _g = Guard;
+            let _com = unsafe { crate::actions::ComGuard::init_sta() };
+            let has = crate::sh::has_portable_devices();
+            HAS_PORTABLE.store(has, Relaxed);
+            let _ = wm::DRIVES_UPDATE.post(hw, DriveUpdate::Portable(has));
+        });
+    if res.is_err() {
+        PORTABLE_IN_FLIGHT.store(false, Relaxed);
+    }
+}
+
+/// Pure helper that merges a single background drive probe into `drives`.
+/// Returns `(changed_ui, icon_changed)`.
+fn apply_drive_meta(drives: &mut [Drive], root: &str, label: Option<&str>, cap: Option<(u64, u64)>, sys: Option<i32>) -> (bool, bool) {
+    let Some(d) = drives.iter_mut().find(|d| d.root.eq_ignore_ascii_case(root)) else {
+        return (false, false);
+    };
+    let mut changed = false;
+    let mut icon_changed = false;
+    if let Some(lbl) = label {
+        let next_title = format_drive_title(d.kind, &d.root, Some(lbl));
+        if d.title != next_title {
+            d.title = next_title;
+            changed = true;
+        }
+    }
+    if let Some(c) = cap {
+        let visually_diff = d.cap.is_none_or(|old| old != c && shown(old) != shown(c));
+        if visually_diff {
+            d.cap = Some(c);
+            changed = true;
+        }
+    }
+    if let Some(ic) = sys && ic >= 0 && d.sys != ic {
+        d.sys = ic;
+        changed = true;
+        icon_changed = true;
+    }
+    (changed, icon_changed)
+}
+
+/// Applies an asynchronous `DriveUpdate` delivered to the main window on `WM_DRIVES`.
+pub(crate) unsafe fn apply_drive_update(h: HWND, upd: DriveUpdate) {
+    match upd {
+        DriveUpdate::Meta { root, label, cap, sys } => {
+            let (changed, icon_changed, new_info) = DRIVES.with_borrow_mut(|drives| {
+                let (c, ic) = apply_drive_meta(drives, &root, label.as_deref(), cap, sys);
+                let info = drives.iter().find(|d| d.root.eq_ignore_ascii_case(&root)).map(|d| (d.title.clone(), d.cap, d.sys));
+                (c, ic, info)
+            });
+            if !changed { return; }
+            if let Some((title, new_cap, new_sys)) = new_info {
+                NAV.with_borrow_mut(|nav| {
+                    for it in nav.iter_mut() {
+                        if it.path.to_str().is_some_and(|p| p.eq_ignore_ascii_case(&root)) {
+                            it.title = title.clone();
+                            it.cap = new_cap;
+                        }
+                    }
+                });
+                nav_dirty();
+                if showing_drives() {
+                    let list = ST.with_borrow_mut(|st| {
+                        if icon_changed {
+                            for r in &mut st.rows {
+                                if !r.hdr && r.grp == 0 && r.name.eq_ignore_ascii_case(&root) {
+                                    r.icon = new_sys;
+                                }
+                            }
+                        }
+                        st.list
+                    });
+                    if !list.is_null() {
+                        InvalidateRect(list, ptr::null(), 0);
+                    }
+                }
+                if showing_drives() || cur_dir().parent().is_none() {
+                    details::refresh();
+                }
+            }
+        }
+        DriveUpdate::Portable(has) => {
+            HAS_PORTABLE.store(has, Relaxed);
+            let shown_now = NAV.with_borrow(|nav| nav.iter().any(|it| it.path.as_os_str() == crate::sh::PORTABLE));
+            if !section_folded(Section::Network) && shown_now != has {
+                nav_rebuild();
+            }
+        }
+    }
+    let _ = h;
 }
 
 /// (free, total) bytes of the drive with root `root`; None when Windows cannot tell.
@@ -89,6 +376,7 @@ fn shown(cap: (u64, u64)) -> (String, String, String, u128) {
 /// Takes the new capacity of each drive that had one, if it looks different; true if any does. A drive without one is not
 /// asked: a network share can stall the UI, and an empty reader gets its own refresh when a card goes in. A failed read keeps
 /// the old value.
+#[cfg(test)]
 fn update_capacity(drives: &mut [Drive], read: impl Fn(&str) -> Option<(u64, u64)>) -> bool {
     let mut changed = false;
     for d in drives.iter_mut().filter(|d| d.cap.is_some()) {
@@ -98,19 +386,6 @@ fn update_capacity(drives: &mut [Drive], read: impl Fn(&str) -> Option<(u64, u64
         }
     }
     changed
-}
-
-/// Free space moves while the window is open (#1746): reads it again for the drive rows and the left pane.
-/// True if something changed, so that the caller repaints the list.
-pub(crate) fn refresh_capacity() -> bool {
-    if !DRIVES.with_borrow_mut(|drives| update_capacity(drives, capacity)) { return false; }
-    NAV.with_borrow_mut(|nav| {
-        for it in nav.iter_mut().filter(|it| it.cap.is_some()) {
-            if let Some((_, _, cap)) = it.path.to_str().and_then(drive_info) { it.cap = cap; }
-        }
-    });
-    nav_dirty();
-    true
 }
 
 /// `\\server\share` as Explorer names a mapped drive: `share (\\server)`.
@@ -267,6 +542,36 @@ mod capacity_tests {
         let mut drives = vec![drive("C:\\", Some((50 * GB, 100 * GB)))];
         assert!(!update_capacity(&mut drives, |_| Some((50 * GB + 4096, 100 * GB))));
         assert!(update_capacity(&mut drives, |_| Some((49 * GB, 100 * GB))));
+    }
+
+    #[test]
+    fn drive_root_of_extracts_uppercase_root_and_skips_virtual_or_unc() {
+        use std::path::Path;
+        assert_eq!(super::drive_root_of(Path::new(r"k:\Video\Clips")).as_deref(), Some(r"K:\"));
+        assert_eq!(super::drive_root_of(Path::new(r"\\?\c:\Users")).as_deref(), Some(r"C:\"));
+        assert_eq!(super::drive_root_of(Path::new(r"\\nas\share")), None);
+        assert_eq!(super::drive_root_of(Path::new(crate::THIS_PC)), None);
+    }
+
+    #[test]
+    fn apply_drive_meta_updates_label_capacity_and_icon_incrementally() {
+        const GB: u64 = 1 << 30;
+        let mut drives = vec![Drive {
+            root: "K:\\".into(),
+            title: "Local disk (K:)".into(),
+            kind: "Local disk",
+            cap: None,
+            icon: 0,
+            sys: 1,
+        }];
+        let (changed, icon_changed) = super::apply_drive_meta(&mut drives, "K:\\", Some("HDD"), Some((400 * GB, 2000 * GB)), Some(7));
+        assert!(changed && icon_changed);
+        assert_eq!(drives[0].title, "HDD (K:)");
+        assert_eq!(drives[0].cap, Some((400 * GB, 2000 * GB)));
+        assert_eq!(drives[0].sys, 7);
+        // Same visual metadata causes no redundant repaint.
+        let (changed2, icon_changed2) = super::apply_drive_meta(&mut drives, "k:\\", Some("HDD"), Some((400 * GB + 1024, 2000 * GB)), Some(7));
+        assert!(!changed2 && !icon_changed2);
     }
 }
 

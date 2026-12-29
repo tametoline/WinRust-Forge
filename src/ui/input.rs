@@ -9,6 +9,9 @@ pub(crate) unsafe fn hit(hwnd: HWND, lp: isize) -> Option<usize> {
     GetClientRect(hwnd, &mut rc);
     let w = rc.right as f32 / s;
     let inside = |b: Box4| x >= b[0] * s && x <= b[2] * s && y >= b[1] * s && y <= b[3] * s;
+    if pref_open() {
+        return hit_update_pref(w, inside);
+    }
     if let Some(i) = SETTINGS.get() {
         return hit_settings_panel(w, i, inside);
     }
@@ -23,6 +26,12 @@ pub(crate) unsafe fn hit(hwnd: HWND, lp: isize) -> Option<usize> {
         return Some(ID_LANG);
     }
     let n_inst = rows().any(|i| INSTALLED[i].load(Relaxed));
+    if n_inst && i18n::install::RELEASES_FIT_CPU && inside(update_pref_box()) {
+        return Some(ID_UPD_PREF);
+    }
+    if update::NEWER.lock().unwrap().is_some() && inside(update_box()) {
+        return Some(ID_UPDATE);
+    }
     match PAGE.get() {
         0 => {
             let upd = UPD_ONLY.get();
@@ -63,6 +72,10 @@ pub(crate) unsafe fn hit(hwnd: HWND, lp: isize) -> Option<usize> {
 /// Runs `job` off the UI thread; its Ok/Err text becomes the status line and the done page follows. `which` = plugin
 /// index, n = rollback.
 pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
+    if pref_open() {
+        click_update_pref(hwnd, id);
+        return;
+    }
     if let Some(i) = SETTINGS.get() {
         click_settings_panel(hwnd, i, id);
         return;
@@ -79,6 +92,9 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             open_lang_list(hwnd);
             HOVER.set(None);
             repaint();
+        }
+        (_, ID_UPD_PREF) => {
+            open_update_pref(hwnd, false);
         }
         (_, ID_UPDATE) => {
             let _ = Command::new(winrust_common::launch::system_program("explorer.exe")).arg(format!("{}/latest", update::BASE)).spawn();
@@ -254,6 +270,9 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 close_settings_if_outside(hwnd, lp);
             }
         }
+        WM_KEYDOWN if pref_open() => {
+            key_update_pref(hwnd, wp as u16);
+        }
         WM_KEYDOWN if SETTINGS.get().is_some() && wp as u16 == VK_ESCAPE => {
             SETTINGS.set(None);
             InvalidateRect(hwnd, null(), 0);
@@ -264,12 +283,13 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
 
             _ => {}
         },
+        WM_PREF_DONE => finish_update_pref(hwnd),
         WM_LANG_DONE => lang_changed(hwnd, wp != 0),
         WM_DONE => finished(hwnd),
         WM_TIMER if wp == 1 => {
             InvalidateRect(hwnd, null(), 0); // the progress page's animation
         }
-        WM_CLOSE if BUSY.load(Relaxed) => {} // closing mid-install would leave the system half-changed
+        WM_CLOSE if BUSY.load(Relaxed) || pref_saving() => {} // closing mid-install or mid-save would leave the system half-changed
         WM_DESTROY => {
             LANG_OPEN.with(|o| {
                 if let Some(h) = o.take() {

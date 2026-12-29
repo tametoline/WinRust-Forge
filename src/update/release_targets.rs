@@ -60,8 +60,9 @@ pub(crate) struct StaleCheck {
 
 impl StaleCheck {
     pub(crate) fn new() -> Self {
+        let outdated = fs::read_to_string(version_file()).is_ok_and(|s| marker_outdated(current(), &s));
         Self {
-            outdated: false,
+            outdated,
             disk_dir: disk_payload(),
             expected_cache: std::collections::HashMap::new(),
             installed_cache: std::collections::HashMap::new(),

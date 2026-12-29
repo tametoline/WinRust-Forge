@@ -61,6 +61,8 @@ pub(crate) const WM_GDRIVE: u32 = WM_APP + 59; // Google Drive overlay worker ->
 pub(crate) const WM_QL_READY: u32 = WM_APP + 60; // Quick Look worker -> Quick Look window: decoded content ready
 pub(crate) const WM_QL_MEDIA: u32 = WM_APP + 61; // MFPlay callback -> Quick Look window: media event ready
 pub(crate) const WM_TAB_FOLDER_DROP: u32 = WM_APP + 62; // OLE drop of folder(s) onto tab strip -> open in existing or new tab(s)
+pub(crate) const WM_DRIVES: u32 = WM_APP + 64; // background drive inventory/capacity/portable probe -> UI
+pub(crate) const WM_PARTNER_REFRESH: u32 = WM_APP + 65; // background dual-pane inactive folder poll -> UI
 
 /// Action dispatched when one or more folders are dropped onto the tab bar.
 #[derive(Debug, PartialEq, Eq)]
@@ -131,6 +133,8 @@ pub(crate) const LINK_MADE: Msg<Result<PathBuf, String>> = Msg::new(WM_LINK_MADE
 pub(crate) const SHELL_TRANSFER: Msg<crate::actions::ShellTransferDone> = Msg::new(WM_SHELL_TRANSFER);
 pub(crate) const DROP_TRANSFER: Msg<crate::actions::DropTransfer> = Msg::new(WM_DROP_TRANSFER);
 pub(crate) const TAB_FOLDER_DROP: Msg<TabFolderDrop> = Msg::new(WM_TAB_FOLDER_DROP);
+pub(crate) const DRIVES_UPDATE: Msg<crate::ui::DriveUpdate> = Msg::new(WM_DRIVES);
+pub(crate) const PARTNER_REFRESH: Msg<crate::dual::PartnerSnapshot> = Msg::new(WM_PARTNER_REFRESH);
 
 /// Wrapping generation counter shared between UI state and background workers.
 pub(crate) struct Epoch(AtomicU32);

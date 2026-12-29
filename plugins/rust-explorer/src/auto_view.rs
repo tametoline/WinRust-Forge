@@ -399,13 +399,30 @@ fn resolve_pure(ctx: &ResolveCtx<'_>, rows: &[Row]) -> (bool, i32) {
     }
 }
 
-/// Resolves the effective `(thumbs, logical_size)` for `dir` using Windows 11-faithful AFTD.
-/// Never writes to `folders.txt`.
-pub(crate) fn resolve_view_for_rows(
+/// Precomputes `desktop.ini` `[ViewState] FolderType=...` off the UI thread during background directory listing.
+/// Skips excluded, virtual, portable, and archive paths so no unnecessary disk I/O occurs.
+pub(crate) fn precompute_desktop_ini(dir: &Path) -> Option<FolderTemplate> {
+    if desk() || icons_only::on() {
+        return None;
+    }
+    let dir_norm = norm_path(dir);
+    let known = known_paths();
+    let in_archive = zipx::split_zip(dir).is_some();
+    if is_hard_excluded(dir, &dir_norm, in_archive, &known.system_roots) || sh::is_portable(&dir.to_path_buf()) {
+        return None;
+    }
+    read_desktop_ini_folder_type(dir)
+}
+
+/// Resolves the effective `(thumbs, logical_size)` for `dir` using Windows 11-faithful AFTD,
+/// accepting an already-read `desktop.ini` result from a background worker (`Some(result)`) so the UI
+/// thread never performs synchronous `fs::metadata` / `File::open` on a slow disk. Never writes to `folders.txt`.
+pub(crate) fn resolve_view_for_rows_with_ini(
     dir: &Path,
     base: (bool, i32),
     has_own_view: bool,
     rows: &[Row],
+    precomputed_ini: Option<Option<FolderTemplate>>,
 ) -> (bool, i32) {
     if has_own_view || base.0 || desk() || icons_only::on() {
         return base;
@@ -416,11 +433,16 @@ pub(crate) fn resolve_view_for_rows(
     if is_hard_excluded(dir, &dir_norm, in_archive, &known.system_roots) {
         return base;
     }
-    let dir_buf = PathBuf::from(dir);
-    let desktop_ini = if sh::is_portable(&dir_buf) {
-        None
-    } else {
-        read_desktop_ini_folder_type(dir)
+    let desktop_ini = match precomputed_ini {
+        Some(ini) => ini,
+        None => {
+            let dir_buf = PathBuf::from(dir);
+            if sh::is_portable(&dir_buf) {
+                None
+            } else {
+                read_desktop_ini_folder_type(dir)
+            }
+        }
     };
     let ctx = ResolveCtx {
         dir,

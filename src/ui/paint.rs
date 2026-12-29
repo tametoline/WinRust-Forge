@@ -118,6 +118,10 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         }
     }
 
+    if pref_open() {
+        paint_update_pref(&ui, w, hover);
+    }
+
     GdipDeleteGraphics(g);
     BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
     SelectObject(mem, ob);
@@ -132,14 +136,27 @@ pub(crate) unsafe fn footer(ui: &Ui, s: &State, hover: Option<usize>) {
     let hot = |id: usize| hover == Some(id);
     let icons = winrust_common::style::icon_face();
     ui.shape([0.0, DESK_H, WIN_W, WIN_H + 1.0], 0.0, argb(HEAD, 255));
+    let link = |id: usize| if hot(id) { TEXT } else { LIT };
     let left = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
 
-    let ver_label = format!(
-        "WinRust-Forge {} · {}",
-        update::current(),
-        t!("автообновление выкл.", "Auto-update off", ja: "公式自動更新オフ")
-    );
-    ui.text(&ver_label, [PAD, UP_T, lang_box()[0] - 10.0, UP_T + LINK_H], 12.0, 400, lerp(DIM, HEAD, 0.15), left);
+    let ver_label = format!("WinRust-Forge {}", update::current());
+    ui.text(&ver_label, [PAD, UP_T, PAD + 144.0, UP_T + LINK_H], 12.0, 400, lerp(DIM, HEAD, 0.15), left);
+    if rows().any(|i| INSTALLED[i].load(Relaxed)) && i18n::install::RELEASES_FIT_CPU {
+        let mode_lbl = mode_short_label(i18n::install::update_mode());
+        let pref_txt = tf!(
+            "Обновления: {} ▾",
+            "Updates: {} ▾",
+            ja: "更新: {} ▾",
+            zh: "更新：{} ▾",
+            tw: "更新：{} ▾",
+            ko: "업데이트: {} ▾",
+            mode_lbl
+        );
+        ui.text(&pref_txt, update_pref_box(), 12.0, 500, link(ID_UPD_PREF), left);
+    }
+    if let Some(v) = update::NEWER.lock().unwrap().clone() {
+        ui.text(&tf!("Новая версия {} ›", "New version {} ›", ar: "إصدار جديد {} ›", ja: "新しいバージョン {} ›", pt: "Nova versão {} ›", zh: "新版本 {} ›", es: "Nueva versión {} ›", de: "Neue Version {} ›", fr: "Nouvelle version {} ›", tr: "Yeni sürüm {} kapıda ›", tw: "新版本 {} ›", uk: "Нова версія {} ›", pl: "Nowa wersja {} ›", v), update_box(), 12.0, 600, link(ID_UPDATE), left);
+    }
     match s.page {
         0 if s.upd => {}
         0 if rows().any(|i| INSTALLED[i].load(Relaxed)) => {

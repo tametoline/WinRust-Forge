@@ -1,18 +1,19 @@
 //! Release version parsing, friendly update error formatting, and unelevated GitHub check.
+use super::write_update_state;
 use crate::{t, tf};
 
-/// Official upstream releases URL is intentionally disabled in WinRust-Forge.
-pub const RELEASE_BASE: &str = "";
+/// WinRust-Forge signed releases base URL.
+pub const RELEASE_BASE: &str = "https://github.com/tametoline/WinRust-Forge/releases";
 
-/// Always true in WinRust-Forge: upstream `HuhDept/WinRust` auto-updates must never overwrite this build.
-pub const OFFICIAL_UPDATES_DISABLED: bool = true;
+/// Official upstream (`HuhDept/WinRust`) updates are replaced by WinRust-Forge's own signed releases.
+pub const OFFICIAL_UPDATES_DISABLED: bool = false;
 
-/// Localized message reported whenever an official update check or apply is invoked.
+/// Localized message kept for compatibility with callers referencing disabled update paths.
 pub fn official_updates_disabled_msg() -> String {
     t!(
-        "Официальные обновления отключены в WinRust-Forge.",
-        "Official updates are disabled in WinRust-Forge.",
-        ja: "公式の自動更新は WinRust-Forge では無効化されています。"
+        "Обновления отключены.",
+        "Updates are disabled.",
+        ja: "更新は無効になっています。"
     )
     .into()
 }
@@ -230,9 +231,66 @@ pub fn friendly_update_error(raw: &str) -> String {
     raw.trim().to_string()
 }
 
-/// Disabled in WinRust-Forge: never contacts upstream `HuhDept/WinRust` releases.
-pub fn check_latest_unelevated(_installed_ver: &str) -> Result<Option<String>, String> {
-    Ok(None)
+/// Checks GitHub's latest release `manifest.txt` without administrator privileges.
+/// Strictly read-only (for showing whether an update is available before prompting UAC).
+/// Full Ed25519 signature + SHA-256 verification still runs in the elevated updater before applying anything.
+pub fn check_latest_unelevated(installed_ver: &str) -> Result<Option<String>, String> {
+    use std::os::windows::process::CommandExt;
+    if !RELEASES_FIT_CPU {
+        return Err(no_release_for_cpu());
+    }
+    let url = format!("{RELEASE_BASE}/latest/download/manifest.txt");
+    let out = std::process::Command::new(crate::launch::system_program("curl.exe"))
+        .args(["-sSL", "--retry", "1", "--max-time", "15", "-w", "\n__HTTP__%{http_code}", &url])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| friendly_update_error(&e.to_string()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let (body, code) = match stdout.rsplit_once("\n__HTTP__") {
+        Some((b, c)) => (b, c.trim().parse::<u16>().unwrap_or(0)),
+        None => (stdout.as_ref(), 0),
+    };
+    if code == 429 || code == 403 {
+        return Err(friendly_update_error(&format!("GitHub HTTP {code} rate limit")));
+    }
+    if code == 404 {
+        return Err(friendly_update_error("HTTP 404"));
+    }
+    if code >= 500 {
+        return Err(friendly_update_error(&format!("HTTP {code}")));
+    }
+    if !out.status.success() || (code != 0 && code >= 400) {
+        let msg = if !stderr.trim().is_empty() { stderr.trim().to_string() } else { format!("HTTP {code} {body}") };
+        return Err(friendly_update_error(&msg));
+    }
+    let Some(latest) = parse_manifest_version(body) else {
+        return Err(friendly_update_error(if !body.trim().is_empty() { body } else { "invalid manifest response" }));
+    };
+    let Some(cur) = parse_ver(installed_ver.trim()) else {
+        return Err(t!(
+            "Версия установленного WinRust-Forge не найдена.",
+            "Installed WinRust-Forge version not found.", ar: "لم يتم العثور على إصدار WinRust-Forge المثبت.",
+            ja: "インストール済み WinRust-Forge のバージョンが見つかりません。",
+            pt: "Versão instalada do WinRust-Forge não encontrada.",
+            zh: "未找到已安装的 WinRust-Forge 版本。",
+            es: "No se encontró la versión instalada de WinRust-Forge.",
+            de: "Installierte WinRust-Forge-Version nicht gefunden.",
+            fr: "Version installée de WinRust-Forge introuvable.",
+            tr: "Kurulu WinRust-Forge sürümü bulunamadı.",
+            tw: "找不到已安裝的 WinRust-Forge 版本。",
+            ko: "설치된 WinRust-Forge 버전을 찾을 수 없습니다.", uk: "Версію встановленого WinRust-Forge не знайдено.", pl: "Nie znaleziono zainstalowanej wersji WinRust-Forge."
+        ).into());
+    };
+    let new_v = parse_ver(&latest).ok_or_else(|| format!("Invalid version: {latest}"))?;
+    let newer = (new_v > cur).then_some(latest.clone());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let note = match &newer {
+        Some(v) => format!("Update available: {v}"),
+        None => "Up to date".into(),
+    };
+    let _ = write_update_state(now, newer.as_deref(), &note);
+    Ok(newer)
 }
 
 /// True when the active desktop is in a fullscreen game/app, busy, or presenting (suppresses update popups).

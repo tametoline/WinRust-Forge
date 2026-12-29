@@ -181,8 +181,11 @@ pub fn save_pin_place(path: &Path, to: usize) -> std::io::Result<()> {
     KNOWN_FOLDERS.with(|cell| pins::move_to(path, to, cell.get_or_init(pins::known_folders)))
 }
 
-/// The OneDrive folder, when OneDrive is set up for this user.
-pub fn onedrive() -> Option<PathBuf> { env::var_os("OneDrive").map(PathBuf::from).filter(|p| p.is_dir()) }
+/// The OneDrive folder, when OneDrive is set up for this user (cached so `WM_ACTIVATE` never hits the disk).
+pub fn onedrive() -> Option<PathBuf> {
+    static CACHED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHED.get_or_init(|| env::var_os("OneDrive").map(PathBuf::from).filter(|p| p.is_dir())).clone()
+}
 
 /// "Hide from Quick access" on the OneDrive row is a marker file, shared by every window and kept across restarts.
 pub(crate) fn onedrive_marker() -> PathBuf {
@@ -200,7 +203,7 @@ pub fn set_onedrive_hidden(hide: bool) -> std::io::Result<()> {
     } else if m.exists() {
         std::fs::remove_file(&m)?;
     }
-    nav_refresh();
+    nav_rebuild();
     Ok(())
 }
 
@@ -209,7 +212,7 @@ pub fn nav_refresh_pins() {
     if NAVWND.get() == 0 { return; }
     nav_follow();
     if labels::reload() {
-        nav_refresh();
+        nav_rebuild();
         let (tabs, main_list, glist) = ST.with_borrow(|st| (st.tab, st.main_list, st.glist));
         for h in [tabs, main_list, glist].into_iter().filter(|h| !h.is_null()) {
             unsafe { InvalidateRect(h, ptr::null(), 0); }
@@ -220,7 +223,7 @@ pub fn nav_refresh_pins() {
     // another window hid or showed the OneDrive row: rebuild the pane (only the fixed row counts, not a pin of that folder);
     // so does Windows' switch for recent items
     let (shown, files) = NAV.with_borrow(|nav| (nav.iter().any(|x| x.glyph == ONEDRIVE_GLYPH), nav.iter().any(|x| x.path.as_os_str() == RECENT)));
-    if shown != (onedrive().is_some() && !onedrive_hidden()) || files != recent_allowed() { nav_refresh(); return; }
+    if shown != (onedrive().is_some() && !onedrive_hidden()) || files != recent_allowed() { nav_rebuild(); return; }
     let rows = pin_rows();
     let changed = NAV.with_borrow_mut(|nav| {
         let range = FIRST_PIN..FIRST_PIN + PIN_COUNT.get();

@@ -1,5 +1,5 @@
-// WinRust-Forge installer (plugin-launcher.exe): installs rust-explorer (standalone app), photoview, and player.
-// Official upstream auto-updates (HuhDept/WinRust) are disabled.
+// WinRust-Forge installer (plugin-launcher.exe): installs rust-explorer (standalone app), photoview, and player,
+// with signed GitHub Releases updates (notify-only by default, configurable to automatic or off).
 // The plugin exes are embedded (payload.txt, build.rs); a cargo target\release build reads payload\ two levels up in the repository. Needs admin (see app.manifest).
 #![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn, dead_code)]
@@ -92,11 +92,11 @@ const PLUGINS: &[Plugin] = &[
         title: Tr("Файловый менеджер", "File manager", "ファイル マネージャー", "Gerenciador de arquivos", "文件管理器"),
         group: APPS,
         desc: Tr(
-            "Файловый менеджер rust-explorer (WinRust-Forge) рядом со стандартной панелью задач Windows (ярлык «WinRust Explorer» и опциональная регистрация проводником по умолчанию). Автообновление отключено.",
-            "WinRust-Forge rust-explorer file manager alongside the regular Windows taskbar ('WinRust Explorer' shortcut and optional default file manager registration). Official auto-updates are disabled.",
-            "WinRust-Forge の rust-explorer ファイル マネージャー。Windows 標準タスクバーをそのまま使い、スタート メニュー追加と「既定のファイラー登録」の切替に対応（公式の自動更新は無効）。",
-            "Gerenciador de arquivos rust-explorer (WinRust-Forge) ao lado da barra de tarefas do Windows (atalho 'WinRust Explorer' e registro opcional como gerenciador padrão). Atualizações oficiais desativadas.",
-            "WinRust-Forge rust-explorer 文件管理器，保留原版 Windows 任务栏（添加开始菜单快捷方式，可选注册为默认文件管理器）。已禁用官方自动更新。"
+            "Файловый менеджер rust-explorer (WinRust-Forge) рядом со стандартной панелью задач Windows (ярлык «WinRust Explorer» и опциональная регистрация проводником по умолчанию).",
+            "WinRust-Forge rust-explorer file manager alongside the regular Windows taskbar ('WinRust Explorer' shortcut and optional default file manager registration).",
+            "WinRust-Forge の rust-explorer ファイル マネージャー。Windows 標準タスクバーをそのまま使い、スタート メニュー追加と「既定のファイラー登録」の切替に対応。",
+            "Gerenciador de arquivos rust-explorer (WinRust-Forge) ao lado da barra de tarefas do Windows (atalho 'WinRust Explorer' e registro opcional como gerenciador padrão).",
+            "WinRust-Forge rust-explorer 文件管理器，保留原版 Windows 任务栏（添加开始菜单快捷方式，可选注册为默认文件管理器）。"
         ),
         warn: Tr(
             "Ничего системного не меняется: файл в Program Files и ярлык в меню Пуск.",
@@ -185,10 +185,15 @@ fn main() {
     winrust_common::launch::trust_env();
     let args: Vec<String> = winrust_common::launch::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--apply-uri") {
+        let raw = args.get(1).map(String::as_str).unwrap_or("");
+        if let Some(ver) = notify_ui::parse_apply_uri(raw) { notify_ui::launch_update(&ver); }
         return;
     }
     if args.first().map(String::as_str) == Some("--notify") {
-        std::process::exit(NOTIFY_SUPPRESSED as i32);
+        let ver = args.get(1).map(String::as_str).unwrap_or("latest");
+        let force = cfg!(debug_assertions) && args.iter().any(|a| a == "--force");
+        if !notify_ui::show(ver, force) { std::process::exit(NOTIFY_SUPPRESSED as i32); }
+        return;
     }
     if args.first().map(String::as_str) == Some("--updater") {
         let demo = cfg!(debug_assertions) && args.iter().any(|a| a == "--demo-update");
@@ -216,6 +221,12 @@ fn main() {
         let title = wide("WinRust-Forge");
         let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), style | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, null_mut(), null_mut(), hi, null());
         winrust_common::icons::apply(hwnd, 1);
+        let h = hwnd as isize;
+        thread::spawn(move || {
+            if update::look_for_update().is_some() {
+                InvalidateRect(h as HWND, null(), 0);
+            }
+        });
         DwmSetWindowAttribute(hwnd, 20, &1i32 as *const i32 as *const _, 4); // dark title bar
         DwmSetWindowAttribute(hwnd, 35, &ui::HEAD as *const u32 as *const _, 4); // caption colour = the header's (Win11; ignored on Win10)
         let mut m: MSG = zeroed();

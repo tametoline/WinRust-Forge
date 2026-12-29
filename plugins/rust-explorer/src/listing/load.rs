@@ -10,9 +10,16 @@ use super::rows::{folder_names_for, rows_changed_from, rows_differ};
 /// Reads `dir` here and now and shows it.
 pub(crate) fn load(h: HWND, dir: PathBuf) { load_with(h, folder_path::normalize(dir), None); }
 
-/// `load` with the rows a worker read, in the order `sort`.
-pub(super) fn load_read(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, sort: (usize, bool), rows: Vec<Row>) {
-    load_with(h, dir, Some((seen, sort, rows)));
+/// `load` with the rows a worker read, in the order `sort`, plus any precomputed `desktop.ini` template.
+pub(super) fn load_read(
+    h: HWND,
+    dir: PathBuf,
+    seen: Option<std::time::SystemTime>,
+    sort: (usize, bool),
+    rows: Vec<Row>,
+    desktop_ini: Option<auto_view::FolderTemplate>,
+) {
+    load_with(h, dir, Some((seen, sort, rows, desktop_ini)));
 }
 
 /// Another view of the folder or the search results on screen: the rows are laid out anew, the disk is not read.
@@ -50,7 +57,7 @@ fn notify_shell_if_needed(network_refresh: bool, dir: &Path, notify: impl FnOnce
     }
 }
 
-type Ready = (Option<std::time::SystemTime>, (usize, bool), Vec<Row>);
+type Ready = (Option<std::time::SystemTime>, (usize, bool), Vec<Row>, Option<auto_view::FolderTemplate>);
 
 fn load_with(h: HWND, dir: PathBuf, ready: Option<Ready>) {
     let moved = ST.with_borrow(|st| st.dir != dir);
@@ -68,8 +75,9 @@ fn load_with(h: HWND, dir: PathBuf, ready: Option<Ready>) {
         ui::set_search(None); // a folder again: the pill shows its path, and rows group again
         ui::place_edit(ST.with_borrow(|st| st.tab));
     }
+    let precomputed_ini = ready.as_ref().map(|r| r.3);
     let rows = match ready {
-        Some((_, sort, mut rows)) => {
+        Some((_, sort, mut rows, _)) => {
             let now = (SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
             if now != sort && !is_home(&dir) { sort_rows(&mut rows, now.0, now.1, group_by(&dir)); } // a header was clicked meanwhile
             Some(rows)
@@ -90,7 +98,7 @@ fn load_with(h: HWND, dir: PathBuf, ready: Option<Ready>) {
             apply_folder_view(viewmode::COLUMN_SIZE, true);
         } else if moved || !in_zip() {
             // a view picked in an archive is not remembered: it stays until the window goes elsewhere
-            let (thumbs, size) = auto_view::resolve_view_for_rows(&dir, base_view, has_own_view, &rows);
+            let (thumbs, size) = auto_view::resolve_view_for_rows_with_ini(&dir, base_view, has_own_view, &rows, precomputed_ini);
             apply_folder_view(size, thumbs);
         }
     }
@@ -99,18 +107,33 @@ fn load_with(h: HWND, dir: PathBuf, ready: Option<Ready>) {
 }
 
 /// Shows `rows` of another folder, sorted by `sort`: the second half of `load`, for rows read on a worker.
-pub(super) fn show_folder(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, rows: Vec<Row>, sort: (usize, bool)) {
+pub(super) fn show_folder(
+    h: HWND,
+    dir: PathBuf,
+    seen: Option<std::time::SystemTime>,
+    rows: Vec<Row>,
+    sort: (usize, bool),
+    desktop_ini: Option<auto_view::FolderTemplate>,
+) {
     folders::visited(&dir);
-    show(h, dir, seen, rows, sort, false);
+    show(h, dir, seen, rows, sort, false, Some(desktop_ini));
 }
 
 /// An empty list in place of `dir`, whose rows are still being read; the disk is not asked for anything.
 pub(super) fn show_loading(h: HWND, dir: PathBuf) {
     let sort = folders::for_dir(&dir).0;
-    show(h, dir, None, vec![], sort, true);
+    show(h, dir, None, vec![], sort, true, Some(None));
 }
 
-fn show(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, rows: Vec<Row>, sort: (usize, bool), quiet: bool) {
+fn show(
+    h: HWND,
+    dir: PathBuf,
+    seen: Option<std::time::SystemTime>,
+    rows: Vec<Row>,
+    sort: (usize, bool),
+    quiet: bool,
+    precomputed_ini: Option<Option<auto_view::FolderTemplate>>,
+) {
     SORT_COL.store(sort.0, Relaxed);
     SORT_ASC.store(sort.1, Relaxed);
     remember_scroll();
@@ -121,7 +144,7 @@ fn show(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, rows: Vec<Ro
     let (thumbs, size) = if quiet {
         base_view
     } else {
-        auto_view::resolve_view_for_rows(&dir, base_view, has_own_view, &rows)
+        auto_view::resolve_view_for_rows_with_ini(&dir, base_view, has_own_view, &rows, precomputed_ini)
     };
     apply_folder_view(size, thumbs);
     load_rows(h, dir, seen, rows, quiet);
@@ -129,6 +152,9 @@ fn show(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, rows: Vec<Ro
 
 pub(super) fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, mut rows: Vec<Row>, network_refresh: bool) {
     super::reader::loaded();
+    if !network_refresh {
+        super::reader::clear_pending_on_show(h);
+    }
     ui::smooth_scroll::cancel_all();
     let from = cur_dir(); // going up from it selects the folder we were in (#879)
     sync_group_state(); // the icon list's own folds are about to be rebuilt or hidden
@@ -262,7 +288,12 @@ pub(super) fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTim
         select_row(&child);
     }
     if !desk() {
-        if !network_refresh { maybe_auto_calc_folder_sizes(h, &dir); }
+        if !network_refresh {
+            maybe_auto_calc_folder_sizes(h, &dir);
+            if pc_page && !same {
+                ui::request_all_drives_async(h, true);
+            }
+        }
         details::refresh(); // a new folder or a new selection: the details pane follows
         unsafe {
             ui::status_dirty(h); // and so does the item count

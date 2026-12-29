@@ -4,6 +4,21 @@ use super::*;
 
 pub(crate) unsafe fn dispatch_loop_key(msg: &MSG, list: HWND) -> bool {
     if desk() && desk::context_key(msg) { return true; }
+    // Esc cancels an in-flight slow folder/drive load from anywhere in the window (except active text edits).
+    if !desk() && msg.message == WM_KEYDOWN && msg.wParam == 0x1B && msg.lParam & (1 << 30) == 0
+        && winrust_common::shortcuts::current_mods() == 0
+        && listing::loading_active()
+    {
+        let mut cls = [0u16; 16];
+        let n = GetClassNameW(msg.hwnd, cls.as_mut_ptr(), cls.len() as i32) as usize;
+        let is_edit = String::from_utf16_lossy(&cls[..n]).eq_ignore_ascii_case("Edit");
+        if !is_edit {
+            let root = GetAncestor(msg.hwnd, GA_ROOT);
+            if listing::cancel_loading(root) {
+                return true;
+            }
+        }
+    }
     // Shift+F10 arrives as WM_SYSKEYDOWN, which the list never reports as LVN_KEYDOWN: open the same menu as VK_APPS.
     // Only the list or the window itself: while an edit has focus its own menu must stay untouched (#670).
     if !desk() && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) && msg.wParam == 0x79 /* VK_F10 */
@@ -181,6 +196,7 @@ pub(super) unsafe fn on_timer(h: HWND, wp: WPARAM) -> Option<LRESULT> {
             w if w == navigate::ejected::EJECT_TIMER => { navigate::ejected::close(h); return Some(0); }
             w if w == navigate::zoom::ZOOM_TIMER => { navigate::zoom::commit_zoom(h); return Some(0); }
             w if w == navigate::zoom::ZOOM_SAVE_TIMER => { navigate::zoom::flush_zoom_save(h); return Some(0); }
+            w if w == listing::LOAD_UI_TIMER => { listing::on_load_timer(h); return Some(0); }
             w if w == places::PLACE_SAVE_TIMER => { KillTimer(h, places::PLACE_SAVE_TIMER); save_place(h); return Some(0); }
             w if w == RESORT_TIMER => {
                 KillTimer(h, RESORT_TIMER);

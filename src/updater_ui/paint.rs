@@ -140,7 +140,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     FillRect(mem, &RECT { left: 0, top: px(63.0), right: cw, bottom: px(65.0) }, abr);
     DeleteObject(abr);
 
-    let title = if is_demo { "WinRust Updater (Demo)" } else { "WinRust Updater" };
+    let title = if is_demo { "WinRust-Forge Updater (Demo)" } else { "WinRust-Forge Updater" };
     draw_txt(mem, title, [24.0, 12.0, UW_W - 24.0, 38.0], 19.0, 600, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     let ver_line = tf!("Установлена версия {} · Проверка: {}", "Installed {} · Last check: {}", ar: "المثبّت {} · آخر تحقق: {}", ja: "インストール済み {} · 最終確認: {}", pt: "Instalado {} · Última verificação: {}", zh: "已安装 {} · 上次检查：{}", es: "Instalado {} · Última comprobación: {}", de: "Installiert {} · Letzte Prüfung: {}", fr: "Installé {} · Dernière vérification : {}", tr: "Kurulu {} · Son denetim: {}", tw: "已安裝 {} · 上次檢查：{}", ko: "설치됨 {} · 마지막 확인: {}", uk: "Встановлена версія {} · Перевірка: {}", pl: "Zainstalowano {} · Ostatnie sprawdzenie: {}", update::tracked_version(), fmt_age(checked));
     draw_txt(mem, &ver_line, [24.0, 38.0, UW_W - 24.0, 58.0], 12.0, 400, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER);

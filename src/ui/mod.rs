@@ -8,6 +8,7 @@ mod lang;
 mod layout;
 mod paint;
 mod state;
+mod update_pref;
 mod wintools_panel;
 mod wintools_state;
 
@@ -18,6 +19,7 @@ pub(crate) use input::*;
 pub(crate) use lang::*;
 pub(crate) use paint::*;
 pub(crate) use state::*;
+pub(crate) use update_pref::*;
 pub(crate) use wintools_panel::*;
 pub(crate) use wintools_state::{WtAction, WtUiState};
 pub(crate) use draw::ACCENT;

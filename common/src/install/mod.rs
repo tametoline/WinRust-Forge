@@ -94,16 +94,57 @@ pub const fn autoupdate_enabled_for(releases_fit_cpu: bool, reg_value: Option<u3
     releases_fit_cpu && !matches!(reg_value, Some(0))
 }
 
-/// Automatic official updates are permanently disabled in this custom build.
+/// User-selected update policy for WinRust-Forge (default: `NotifyOnly`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateMode {
+    /// Background checks run hourly and show a notification popup; user clicks "Update now" to apply.
+    NotifyOnly,
+    /// Background checks run hourly and silently download & apply signed updates (no UAC prompt).
+    AutoInstall,
+    /// No background checks or automatic updates; manual checks still work via WinRust-Forge Updater.
+    Off,
+}
+
+/// Whether automatic background update checks are enabled (`HKLM\...\Uninstall\WinRust\AutoUpdate != 0`) and releases match this CPU.
 pub fn autoupdate_enabled() -> bool {
-    let _ = autoupdate_enabled_for(RELEASES_FIT_CPU, crate::reg::get_dword(ARP_KEY, "AutoUpdate"));
-    false
+    autoupdate_enabled_for(RELEASES_FIT_CPU, crate::reg::get_dword(ARP_KEY, "AutoUpdate"))
+}
+
+/// Whether notify-only mode is active given `AutoUpdateNotifyOnly` DWORD.
+/// Defaults to `true` (notify before installing) when unset so users are never surprised by silent background changes.
+pub const fn notify_only_enabled_for(reg_value: Option<u32>) -> bool {
+    !matches!(reg_value, Some(0))
 }
 
 /// Whether the background watcher should only notify (ask before installing) instead of silently installing updates.
-/// Defaults to `false` so existing `Auto-update` behavior stays unchanged unless the user explicitly enables notify-only.
+/// Defaults to `true` (notify-only) unless the user explicitly chose silent auto-install (`0`).
 pub fn notify_only_enabled() -> bool {
-    crate::reg::get_dword(ARP_KEY, "AutoUpdateNotifyOnly") == Some(1)
+    notify_only_enabled_for(crate::reg::get_dword(ARP_KEY, "AutoUpdateNotifyOnly"))
+}
+
+/// Computes the effective `UpdateMode` from CPU support and registry values.
+pub const fn update_mode_for(releases_fit_cpu: bool, auto_val: Option<u32>, notify_val: Option<u32>) -> UpdateMode {
+    if !autoupdate_enabled_for(releases_fit_cpu, auto_val) {
+        UpdateMode::Off
+    } else if notify_only_enabled_for(notify_val) {
+        UpdateMode::NotifyOnly
+    } else {
+        UpdateMode::AutoInstall
+    }
+}
+
+/// Current installed update mode (`NotifyOnly` by default).
+pub fn update_mode() -> UpdateMode {
+    update_mode_for(
+        RELEASES_FIT_CPU,
+        crate::reg::get_dword(ARP_KEY, "AutoUpdate"),
+        crate::reg::get_dword(ARP_KEY, "AutoUpdateNotifyOnly"),
+    )
+}
+
+/// True once the user has chosen their update preference (either in the first-time setup popup or in Updater).
+pub fn update_pref_asked() -> bool {
+    crate::reg::get_dword(ARP_KEY, "UpdatePrefAsked") == Some(1)
 }
 
 /// `%ProgramData%\WinRust\update-state.txt` (world-readable status written by `WinRust.exe autoupdate`).
@@ -402,12 +443,21 @@ mod tests {
     }
 
     #[test]
-    fn official_autoupdate_is_permanently_disabled() {
+    fn forge_updates_target_forge_repo_and_default_to_notify_only() {
         const {
-            assert!(OFFICIAL_UPDATES_DISABLED);
-            assert!(RELEASE_BASE.is_empty());
+            assert!(!OFFICIAL_UPDATES_DISABLED);
         }
-        assert!(!autoupdate_enabled());
-        assert_eq!(check_latest_unelevated("v0.9.0"), Ok(None));
+        assert_eq!(RELEASE_BASE, "https://github.com/tametoline/WinRust-Forge/releases");
+        // Notify-only is ON by default unless explicitly set to 0.
+        assert!(notify_only_enabled_for(None));
+        assert!(notify_only_enabled_for(Some(1)));
+        assert!(!notify_only_enabled_for(Some(0)));
+
+        assert_eq!(update_mode_for(true, None, None), UpdateMode::NotifyOnly);
+        assert_eq!(update_mode_for(true, Some(1), Some(1)), UpdateMode::NotifyOnly);
+        assert_eq!(update_mode_for(true, Some(1), Some(0)), UpdateMode::AutoInstall);
+        assert_eq!(update_mode_for(true, Some(0), Some(1)), UpdateMode::Off);
+        assert_eq!(update_mode_for(true, Some(0), Some(0)), UpdateMode::Off);
+        assert_eq!(update_mode_for(false, Some(1), Some(0)), UpdateMode::Off);
     }
 }

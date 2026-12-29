@@ -29,7 +29,11 @@ pub(super) use group::{bucket_of_day, BCTX, BucketCtx};
 pub(super) use icon_groups::{icon_group_label, sync_group_state};
 pub(crate) use icon_groups::has_visible_group_outside;
 pub(super) use load::{load, relist};
-pub(super) use reader::{Answer, answered, go, go_tab, front, go_then, loading, on_worker, start, reload, reload_kept, reload_then, reopen};
+pub(super) use reader::{
+    Answer, LOAD_UI_TIMER, answered, begin_net_loading, cancel_loading, finish_net_loading, front, go,
+    go_or_open, go_tab, go_then, loading, loading_active, loading_center_lines, loading_status_text,
+    loading_visual, on_load_timer, on_worker, reload, reload_kept, reload_then, reopen, start,
+};
 pub(super) use refresh::{in_use, refresh_if_changed};
 pub(super) use rows::{
     calc_dir_folder_sizes, changed_at, date_text, desk_rows_changed, folder_names_for,

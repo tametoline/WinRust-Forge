@@ -1298,20 +1298,24 @@ unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             GetClientRect(h, &mut cr);
             let hit = CS.with_borrow(|s| hit_test(s, x, y, cr.right, cr.bottom));
             if let Hit::Row(ci, ri) = hit {
-                let target = CS.with_borrow(|s| {
+                let candidate = CS.with_borrow(|s| {
                     let col = s.cols.get(ci)?;
                     let r = col.rows.get(ri)?;
                     let path = crate::exact::row_path(&col.dir, &r.name);
-                    if r.dir {
-                        Some(path)
-                    } else if is_lnk(&path) {
-                        link_target(&path).filter(|t| t.is_dir())
-                    } else {
-                        None
-                    }
+                    Some((s.main, path, r.dir))
                 });
-                if let Some(dir) = target {
-                    tab_open(dir);
+                if let Some((main, path, is_dir)) = candidate {
+                    if is_dir {
+                        tab_open(path);
+                    } else if is_lnk(&path) && !main.is_null() {
+                        let hw = main as isize;
+                        let _ = std::thread::Builder::new().name("col-lnk-tab".into()).spawn(move || {
+                            let _com = actions::ComGuard::init_sta();
+                            if let Some(d) = link_target(&path).filter(|t| t.is_dir()) {
+                                let _ = wm::ROWS.post(hw, listing::Answer::OpenBgTab(d));
+                            }
+                        });
+                    }
                 }
             }
             0

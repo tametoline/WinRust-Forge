@@ -82,7 +82,9 @@ pub unsafe fn paint_status(h: HWND) {
             (s, 0) => format!("{}  \u{00B7}  {}", items_text(n), selected(s)),
             (s, b) => format!("{}  \u{00B7}  {}  \u{00B7}  {}", items_text(n), selected(s), size_text(b)),
         };
-        let left = crate::jobs::status_text().unwrap_or(left); // a copy, packing or unpacking in progress
+        let load_msg = crate::listing::loading_status_text();
+        let is_loading = load_msg.is_some();
+        let left = load_msg.or_else(crate::jobs::status_text).unwrap_or(left); // slow folder load, or a copy/packing/unpacking job
         let by = [
             t!("Имя", "Name", ar: "الاسم", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름", uk: "Ім'я", de: "Name", pl: "Nazwa"),
             t!("Дата", "Date", ar: "التاريخ", ja: "日付", pt: "Data", zh: "日期", es: "Fecha", de: "Datum", tr: "Tarih", tw: "日期", ko: "날짜", uk: "Дата", pl: "Data"),
@@ -93,9 +95,15 @@ pub unsafe fn paint_status(h: HWND) {
         let f = font(12, 400, ui_face()) as HFONT;
         let of = SelectObject(dc, f);
         SetBkMode(dc, TRANSPARENT as i32);
-        text(dc, &left, rc(strip.left + sc(14), strip.top, strip.right / 2, strip.bottom), pal().dim, DT_LEFT);
+        let left_right = if is_loading {
+            if drives { strip.right - sc(14) } else { (strip.right - sc(120)).max(strip.right / 2) }
+        } else {
+            strip.right / 2
+        };
+        let left_ink = if is_loading { mix(pal().dim, pal().text, 0.72) } else { pal().dim };
+        text(dc, &left, rc(strip.left + sc(14), strip.top, left_right, strip.bottom), left_ink, DT_LEFT);
         if !drives {
-            text(dc, &right, rc(strip.right / 2, strip.top, strip.right - sc(14), strip.bottom), pal().dim, DT_RIGHT);
+            text(dc, &right, rc(left_right.max(strip.right / 2), strip.top, strip.right - sc(14), strip.bottom), pal().dim, DT_RIGHT);
         }
         SelectObject(dc, of);
         DeleteObject(f);

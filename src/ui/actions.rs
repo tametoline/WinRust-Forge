@@ -78,11 +78,21 @@ pub(crate) fn switch_default_filer(hwnd: HWND) {
     });
 }
 
-/// The job ended (WM_DONE): the done page.
+/// The job ended (WM_DONE): the done page (and on first install/update, prompt for the user's update preference once).
 pub(crate) unsafe fn finished(hwnd: HWND) {
     KillTimer(hwnd, 1);
     PAGE.set(3);
-    InvalidateRect(hwnd, null(), 0);
+    let any_installed = PLUGINS.iter().any(|p| (p.installed)());
+    if should_prompt_first_time(
+        any_installed,
+        REMOVING_ALL.get(),
+        i18n::install::RELEASES_FIT_CPU,
+        i18n::install::update_pref_asked(),
+    ) {
+        open_update_pref(hwnd, true);
+    } else {
+        InvalidateRect(hwnd, null(), 0);
+    }
 }
 
 /// The desktop's job: removes what was unticked, installs what was ticked, nothing else. A failed step does not

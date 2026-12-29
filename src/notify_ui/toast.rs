@@ -50,9 +50,9 @@ fn toast_command() -> String {
 
 fn register_toast() {
     let cmd = toast_command();
-    let _ = run("reg", &["add", AUMID_KEY, "/v", "DisplayName", "/t", "REG_SZ", "/d", "WinRust Updater", "/f"]);
+    let _ = run("reg", &["add", AUMID_KEY, "/v", "DisplayName", "/t", "REG_SZ", "/d", "WinRust-Forge Updater", "/f"]);
     let _ = run("reg", &["add", AUMID_KEY, "/v", "ShowInSettings", "/t", "REG_DWORD", "/d", "1", "/f"]);
-    let _ = run("reg", &["add", PROTO_KEY, "/ve", "/t", "REG_SZ", "/d", "URL:WinRust Update", "/f"]);
+    let _ = run("reg", &["add", PROTO_KEY, "/ve", "/t", "REG_SZ", "/d", "URL:WinRust-Forge Update", "/f"]);
     let _ = run("reg", &["add", PROTO_KEY, "/v", "URL Protocol", "/t", "REG_SZ", "/d", "", "/f"]);
     let _ = run("reg", &["add", &format!(r"{PROTO_KEY}\shell\open\command"), "/ve", "/t", "REG_SZ", "/d", &cmd, "/f"]);
 }
@@ -82,20 +82,20 @@ fn installed(ver: &str) -> bool {
 
 pub(super) fn notify_title(ver: &str) -> String {
     if installed(ver) {
-        return tf!("WinRust обновлён до {ver}", "WinRust was updated to {ver}", ar: "حُدّث WinRust إلى {ver}", ja: "WinRust を {ver} に更新しました", pt: "WinRust foi atualizado para {ver}", zh: "WinRust 已更新到 {ver}", es: "WinRust se actualizó a {ver}", de: "WinRust wurde auf {ver} aktualisiert", fr: "WinRust a été mis à jour vers {ver}", tr: "WinRust {ver} sürümüne güncellendi", tw: "WinRust 已更新至 {ver}", ko: "WinRust가 {ver}(으)로 업데이트되었습니다", uk: "WinRust оновлено до {ver}", pl: "Zaktualizowano WinRust do {ver}");
+        return tf!("WinRust-Forge обновлён до {ver}", "WinRust-Forge was updated to {ver}", ar: "حُدّث WinRust-Forge إلى {ver}", ja: "WinRust-Forge を {ver} に更新しました", pt: "WinRust-Forge foi atualizado para {ver}", zh: "WinRust-Forge 已更新到 {ver}", es: "WinRust-Forge se actualizó a {ver}", de: "WinRust-Forge wurde auf {ver} aktualisiert", fr: "WinRust-Forge a été mis à jour vers {ver}", tr: "WinRust-Forge {ver} sürümüne güncellendi", tw: "WinRust-Forge 已更新至 {ver}", ko: "WinRust-Forge가 {ver}(으)로 업데이트되었습니다", uk: "WinRust-Forge оновлено до {ver}", pl: "Zaktualizowano WinRust-Forge do {ver}");
     }
     tf!(
-        "Доступно обновление WinRust {ver}",
-        "WinRust {ver} is available", ar: "WinRust {ver} متوفر",
-        ja: "WinRust {ver} が利用可能です",
-        pt: "WinRust {ver} está disponível",
-        zh: "WinRust {ver} 可用",
-        es: "WinRust {ver} está disponible",
-        de: "WinRust {ver} ist verfügbar",
-        fr: "WinRust {ver} est disponible",
-        tr: "WinRust {ver} kullanılabilir",
-        tw: "WinRust {ver} 已推出",
-        ko: "WinRust {ver} 업데이트 사용 가능", uk: "Доступне оновлення WinRust {ver}", pl: "Dostępny jest WinRust {ver}"
+        "Доступно обновление WinRust-Forge {ver}",
+        "WinRust-Forge {ver} is available", ar: "WinRust-Forge {ver} متوفر",
+        ja: "WinRust-Forge {ver} が利用可能です",
+        pt: "WinRust-Forge {ver} está disponível",
+        zh: "WinRust-Forge {ver} 可用",
+        es: "WinRust-Forge {ver} está disponible",
+        de: "WinRust-Forge {ver} ist verfügbar",
+        fr: "WinRust-Forge {ver} est disponible",
+        tr: "WinRust-Forge {ver} kullanılabilir",
+        tw: "WinRust-Forge {ver} 已推出",
+        ko: "WinRust-Forge {ver} 업데이트 사용 가능", uk: "Доступне оновлення WinRust-Forge {ver}", pl: "Dostępny jest WinRust-Forge {ver}"
     )
 }
 
