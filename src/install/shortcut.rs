@@ -105,11 +105,13 @@ mod tests {
         create_shortcut(&lnk, &target, "--updater").expect("creates .lnk via COM");
         assert!(lnk.is_file());
         let got = read_shortcut_target(&lnk).expect("reads .lnk target via COM");
+        let got_canon = std::fs::canonicalize(&got).unwrap_or(got);
+        let target_canon = std::fs::canonicalize(&target).unwrap_or(target);
         assert!(
-            got.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy()),
+            got_canon.to_string_lossy().eq_ignore_ascii_case(&target_canon.to_string_lossy()),
             "got {} expected {}",
-            got.display(),
-            target.display()
+            got_canon.display(),
+            target_canon.display()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
