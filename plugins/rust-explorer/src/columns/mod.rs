@@ -122,8 +122,15 @@ pub(super) enum DragKind {
     HScroll(i32, i32),
     /// Dragging a column's vertical scrollbar thumb: `(col_index, start_client_y, start_scroll_y)`.
     VScroll(usize, i32, i32),
-    /// Potential OLE drag-out from `(col_index, row_index, start_client_x, start_client_y)`.
-    RowDrag(usize, usize, i32, i32),
+    /// Potential OLE drag-out from a column row; `activate_on_up` defers window activation until mouse-up when started inactive.
+    RowDrag {
+        ci: usize,
+        ri: usize,
+        start_x: i32,
+        start_y: i32,
+        activate_on_up: bool,
+        toggle_ctrl_on_up: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

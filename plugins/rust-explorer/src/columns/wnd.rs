@@ -1036,8 +1036,42 @@ fn scroll_at(hwnd: HWND, client_x: i32, delta: i32, horiz: bool) {
 
 // ---------- window proc ----------
 
+unsafe fn should_defer_col_mouse_activate(h: HWND, lp: LPARAM, pt: POINT) -> bool {
+    let ht_code = (lp & 0xFFFF) as u16;
+    let mouse_msg = ((lp >> 16) & 0xFFFF) as u32;
+    let inactive = ui::is_inactive_window(h);
+    if !ui::should_defer_mouse_activate(desk(), inactive, ht_code, mouse_msg, true, false) {
+        return false;
+    }
+    CS.with_borrow(|s| {
+        if !s.rename_edit.is_null() {
+            return false;
+        }
+        let mut cr: RECT = std::mem::zeroed();
+        GetClientRect(h, &mut cr);
+        match hit_test(s, pt.x, pt.y, cr.right, cr.bottom) {
+            Hit::Row(ci, ri) => s
+                .cols
+                .get(ci)
+                .and_then(|c| c.rows.get(ri))
+                .is_some_and(|r| !r.hdr && !is_special_row(&r.name)),
+            _ => false,
+        }
+    })
+}
+
 unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match m {
+        WM_MOUSEACTIVATE => {
+            let mut pt: POINT = std::mem::zeroed();
+            if GetCursorPos(&mut pt) != 0 {
+                ScreenToClient(h, &mut pt);
+                if should_defer_col_mouse_activate(h, lp, pt) {
+                    return MA_NOACTIVATE as isize;
+                }
+            }
+            DefWindowProcW(h, m, wp, lp)
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             paint::paint(h);
@@ -1156,10 +1190,14 @@ unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         });
                         InvalidateRect(h, ptr::null(), 0);
                     }
-                    DragKind::RowDrag(ci, ri, sx, sy) => {
-                        let dx = (x - sx).abs();
-                        let dy = (y - sy).abs();
-                        if dx >= GetSystemMetrics(SM_CXDRAG).max(4) || dy >= GetSystemMetrics(SM_CYDRAG).max(4) {
+                    DragKind::RowDrag { ci, ri, start_x, start_y, .. } => {
+                        if wp & 0x0001 /* MK_LBUTTON */ == 0 {
+                            CS.with_borrow_mut(|s| s.drag = None);
+                            if GetCapture() == h { ReleaseCapture(); }
+                            return 0;
+                        }
+                        let (cx, cy) = ui::left_drag_threshold();
+                        if ui::left_drag_exceeded(POINT { x: start_x, y: start_y }, POINT { x, y }, cx, cy) {
                             CS.with_borrow_mut(|s| s.drag = None);
                             ReleaseCapture();
                             let drag_info = CS.with_borrow(|s| {
@@ -1228,7 +1266,6 @@ unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             0
         }
         WM_LBUTTONDOWN => {
-            SetFocus(h);
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
@@ -1236,6 +1273,14 @@ unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(h, &mut cr);
             let hit = CS.with_borrow(|s| hit_test(s, x, y, cr.right, cr.bottom));
+            let inactive = ui::is_inactive_window(h);
+            let defer_focus = inactive
+                && matches!(hit, Hit::Row(ci, ri) if CS.with_borrow(|s| {
+                    s.cols.get(ci).and_then(|c| c.rows.get(ri)).is_some_and(|r| !r.hdr && !is_special_row(&r.name))
+                }));
+            if !defer_focus {
+                SetFocus(h);
+            }
             match hit {
                 Hit::Divider(ci) => {
                     let start_w = CS.with_borrow(|s| s.cols[ci].width_dip);
@@ -1286,14 +1331,26 @@ unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     toggle_column_row_mark(h, ci, ri);
                 }
                 Hit::Row(ci, ri) => {
-                    // If clicking an already-selected item without modifiers, allow drag-out without losing multi-selection
-                    let already_multi = !ctrl && !shift && CS.with_borrow(|s| {
-                        s.active_col == ci && s.cols[ci].selected.len() > 1 && s.cols[ci].selected.contains(&ri)
+                    // Keep multi-selection intact while dragging out; also keep Ctrl+selected intact for Ctrl+drag copy.
+                    let (already_multi, ctrl_already) = CS.with_borrow(|s| {
+                        let same = s.active_col == ci && s.cols.get(ci).is_some_and(|c| c.selected.contains(&ri));
+                        let multi = !ctrl && !shift && same && s.cols[ci].selected.len() > 1;
+                        let ctrl_keep = ctrl && !shift && same;
+                        (multi, ctrl_keep)
                     });
-                    if !already_multi {
+                    if !already_multi && !ctrl_already {
                         select_item(ci, ri, ctrl, shift);
                     }
-                    CS.with_borrow_mut(|s| s.drag = Some(DragKind::RowDrag(ci, ri, x, y)));
+                    CS.with_borrow_mut(|s| {
+                        s.drag = Some(DragKind::RowDrag {
+                            ci,
+                            ri,
+                            start_x: x,
+                            start_y: y,
+                            activate_on_up: defer_focus,
+                            toggle_ctrl_on_up: ctrl_already,
+                        });
+                    });
                     SetCapture(h);
                 }
                 Hit::ColEmpty(ci) => {
@@ -1322,15 +1379,20 @@ unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_LBUTTONUP => {
             let drag = CS.with_borrow_mut(|s| s.drag.take());
             if drag.is_some() {
-                ReleaseCapture();
-                if let Some(DragKind::RowDrag(ci, ri, _, _)) = drag {
+                if GetCapture() == h { ReleaseCapture(); }
+                if let Some(DragKind::RowDrag { ci, ri, activate_on_up, toggle_ctrl_on_up, .. }) = drag {
                     let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
                     let shift = GetKeyState(VK_SHIFT as i32) < 0;
-                    if !ctrl && !shift {
+                    if toggle_ctrl_on_up {
+                        select_item(ci, ri, true, false);
+                    } else if !ctrl && !shift {
                         let still_multi = CS.with_borrow(|s| s.active_col == ci && s.cols.get(ci).is_some_and(|c| c.selected.len() > 1));
                         if still_multi {
                             select_item(ci, ri, false, false);
                         }
+                    }
+                    if activate_on_up {
+                        ui::activate_and_focus(h);
                     }
                 }
                 InvalidateRect(h, ptr::null(), 0);
@@ -1338,6 +1400,7 @@ unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             0
         }
         WM_LBUTTONDBLCLK => {
+            SetFocus(h);
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             let mut cr: RECT = std::mem::zeroed();
@@ -1583,8 +1646,11 @@ unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             0
         }
-        WM_CAPTURECHANGED => {
-            CS.with_borrow_mut(|s| s.drag = None);
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            let had = CS.with_borrow_mut(|s| s.drag.take().is_some());
+            if had && m == WM_CANCELMODE && GetCapture() == h {
+                ReleaseCapture();
+            }
             0
         }
         _ => DefWindowProcW(h, m, wp, lp),

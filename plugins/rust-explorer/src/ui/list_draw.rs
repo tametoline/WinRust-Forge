@@ -109,7 +109,7 @@ pub(crate) const USAGE_W: i32 = 110;
 pub(crate) fn card_bg(sel: bool, hot: bool, focus: bool) -> u32 {
     match (sel, focus) {
         (true, true) => mix(listbg(), pal().accent, if hot { 0.26 } else { 0.20 }),
-        (true, false) => mix(listbg(), pal().text, 0.10),
+        (true, false) => mix(mix(listbg(), pal().text, if hot { 0.18 } else { 0.14 }), pal().accent, 0.10),
         _ if hot => mix(listbg(), pal().text, 0.055),
         _ => listbg(),
     }
@@ -277,7 +277,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 fill(dc, pill, mix(base, pal().accent, 0.55), sc(10));
                 fill(dc, rc(pill.left + 1, pill.top + 1, pill.right - 1, pill.bottom - 1), card, sc(10) - 2);
             } else if bg != base { fill(dc, pill, bg, sc(10)); }
-            if sel { fill(dc, rc(pill.left, pill.top + sc(8), pill.left + sc(3), pill.bottom - sc(8)), if focus { pal().accent } else { pal().dim }, sc(3)); }
+            if sel { fill(dc, rc(pill.left, pill.top + sc(8), pill.left + sc(3), pill.bottom - sc(8)), if focus { pal().accent } else { mix(pal().dim, pal().accent, 0.45) }, sc(3)); }
             if let Some(col) = label_color {
                 let dot_y = if !desk() && can_mark && crate::marks::on() && (item_marked || hot) && (pill.bottom - pill.top) < sc(28) {
                     (pill.top + pill.bottom) / 2 + sc(2)

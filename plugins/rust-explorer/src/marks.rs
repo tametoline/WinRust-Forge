@@ -742,6 +742,24 @@ pub(crate) unsafe fn draw_icon_for_items(list: HWND, dc: HDC, cr: RECT, clip: RE
     }
 }
 
+/// Read-only hit test: true when `pt` lies on any item's top-left blue diamond mark zone in `list`.
+pub(crate) unsafe fn hits(list: HWND, pt: POINT) -> bool {
+    if desk() || !on() {
+        return false;
+    }
+    let mut ht: LVHITTESTINFO = std::mem::zeroed();
+    ht.pt = pt;
+    let Ok(i) = usize::try_from(SendMessageW(list, LVM_HITTEST, 0, &mut ht as *mut _ as isize)) else {
+        return false;
+    };
+    if row_mark_target(i).is_none() {
+        return false;
+    }
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut cr);
+    list_item_geometry(list, i, cr).is_some_and(|geom| pt_in_rect(geom.hit, pt))
+}
+
 /// Intercepts a left click / double-click on the top-left mark corner of any ListView item.
 /// Returns `true` when the click toggled a mark (suppressing selection change / item open).
 pub(crate) unsafe fn press(list: HWND, pt: POINT) -> bool {

@@ -20,6 +20,8 @@ const PKEY_AUMID_RELAUNCH_DISPLAY_NAME: PROPERTYKEY = PROPERTYKEY { fmtid: FMTID
 const PKEY_AUMID_ID: PROPERTYKEY = PROPERTYKEY { fmtid: FMTID_APP_USER_MODEL, pid: 5 };
 const TITLE: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9), pid: 2 };
 const LONGEST_TIP: usize = 259; // MAX_PATH without its zero
+const STARTUP_REFRESH_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
+const DEFAULTS_SENTINEL: &str = "<defaults>";
 
 /// Registers the process AppUserModelID so taskbar grouping, Jump List, and middle-click relaunch share one identity.
 pub(crate) fn init_app_id() {
@@ -70,6 +72,41 @@ fn items(pins: &[PathBuf], title: impl Fn(&Path) -> String, removed: &[String]) 
     }).filter(|it| !removed.iter().any(|r| r.to_lowercase() == it.args.to_lowercase())).collect()
 }
 
+fn stamp_file() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(|base| PathBuf::from(base).join(r"WinRust\jumplist-stamp.txt"))
+}
+
+fn format_stamp(exe: &Path, heading: &str, pins_raw: Option<&str>) -> String {
+    let body = pins_raw.unwrap_or(DEFAULTS_SENTINEL);
+    format!("v1\n{}\n{}\n{}", exe.to_string_lossy().to_ascii_lowercase(), heading, body)
+}
+
+fn read_pins_raw(pins_path: Option<&Path>) -> Option<String> {
+    pins_path.and_then(|p| std::fs::read_to_string(p).ok())
+}
+
+fn startup_needs_refresh(stamp_path: &Path, exe: &Path, heading: &str, pins_path: Option<&Path>) -> bool {
+    let desired = format_stamp(exe, heading, read_pins_raw(pins_path).as_deref());
+    std::fs::read_to_string(stamp_path).ok().as_deref() != Some(desired.as_str())
+}
+
+fn save_stamp(stamp_path: &Path, stamp: &str) {
+    if let Some(parent) = stamp_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = stamp_path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, stamp.as_bytes()).is_ok() {
+        if std::fs::rename(&tmp, stamp_path).is_err() {
+            let _ = std::fs::write(stamp_path, stamp.as_bytes());
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::write(stamp_path, stamp.as_bytes());
+    }
+}
+
 /// Writes the list again, on a thread of its own. A failure only leaves the taskbar menu without the folders.
 pub(crate) fn refresh() {
     let _ = std::thread::Builder::new().spawn(|| unsafe {
@@ -79,10 +116,33 @@ pub(crate) fn refresh() {
     });
 }
 
+/// Refreshes the taskbar Jump List on startup only when the exe path, heading locale, or Quick access pins
+/// actually changed since the last committed Jump List, waiting briefly so `ICustomDestinationList::CommitList`
+/// never contends with `explorer.exe` while the taskbar is launching and activating our window.
+pub(crate) fn refresh_on_startup() {
+    let _ = std::thread::Builder::new().name("jumplist-startup".into()).spawn(|| {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let pins_path = pins::file_path();
+        if let Some(stamp_path) = stamp_file()
+            && !startup_needs_refresh(&stamp_path, &exe, pins::heading(), pins_path.as_deref())
+        {
+            return;
+        }
+        std::thread::sleep(STARTUP_REFRESH_DELAY);
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let _ = write();
+            if com { CoUninitialize(); }
+        }
+    });
+}
+
 unsafe fn write() -> Result<()> { unsafe {
     let exe = std::env::current_exe()?;
     // The pins are read inside the lock: of two writers the later one then always has the newest list.
     let _guard = pins::EditLock::named(r"Local\WinRust.RustExplorer.JumpList")?;
+    let pins_path = pins::file_path();
+    let stamp = format_stamp(&exe, pins::heading(), read_pins_raw(pins_path.as_deref()).as_deref());
     let folders = pins::known_folders();
     let pins = pins::load(&folders);
     let list: ICustomDestinationList = CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)?;
@@ -94,7 +154,11 @@ unsafe fn write() -> Result<()> { unsafe {
     for it in items(&pins, |p| pins::title(p, &folders), &removed) { links.AddObject(&link(&exe, &it)?)?; }
     // Refused when recent items are switched off in Windows. Committed even so, and without pins: no old list may stay.
     if links.GetCount()? > 0 { let _ = list.AppendCategory(&HSTRING::from(pins::heading()), &links); }
-    list.CommitList()
+    list.CommitList()?;
+    if let Some(stamp_path) = stamp_file() {
+        save_stamp(&stamp_path, &stamp);
+    }
+    Ok(())
 } }
 
 unsafe fn link(exe: &Path, it: &Item) -> Result<IShellLinkW> { unsafe {
@@ -201,5 +265,36 @@ mod tests {
             assert!(store.GetValue(&PKEY_AUMID_RELAUNCH_COMMAND).unwrap().is_empty());
             DestroyWindow(h);
         }
+    }
+
+    #[test]
+    fn startup_refresh_is_skipped_only_when_exe_heading_and_pins_match() {
+        let dir = std::env::temp_dir().join(format!("rx-jumplist-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stamp_path = dir.join("jumplist-stamp.txt");
+        let pins_path = dir.join("pins.txt");
+        let exe = Path::new(r"C:\Apps\rust-explorer.exe");
+        let exe_upper = Path::new(r"C:\APPS\RUST-EXPLORER.EXE");
+
+        // Missing stamp always requests refresh.
+        assert!(startup_needs_refresh(&stamp_path, exe, "Quick access", Some(&pins_path)));
+
+        // Save stamp for default (missing pins file).
+        save_stamp(&stamp_path, &format_stamp(exe, "Quick access", None));
+        assert!(!startup_needs_refresh(&stamp_path, exe_upper, "Quick access", Some(&pins_path)));
+        assert!(startup_needs_refresh(&stamp_path, Path::new(r"D:\Other\rs-files.exe"), "Quick access", Some(&pins_path)));
+        assert!(startup_needs_refresh(&stamp_path, exe, "クイック アクセス", Some(&pins_path)));
+
+        // Creating or modifying pins invalidates the stamp until saved again.
+        std::fs::write(&pins_path, "# WinRust Quick access v1\nC:\\Users\n").unwrap();
+        assert!(startup_needs_refresh(&stamp_path, exe, "Quick access", Some(&pins_path)));
+        let raw = read_pins_raw(Some(&pins_path));
+        save_stamp(&stamp_path, &format_stamp(exe, "Quick access", raw.as_deref()));
+        assert!(!startup_needs_refresh(&stamp_path, exe, "Quick access", Some(&pins_path)));
+
+        std::fs::write(&pins_path, "# WinRust Quick access v1\nC:\\Users\nD:\\Work\n").unwrap();
+        assert!(startup_needs_refresh(&stamp_path, exe, "Quick access", Some(&pins_path)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

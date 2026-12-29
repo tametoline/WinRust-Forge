@@ -148,7 +148,7 @@ fn main() {
     let new_window = winrust_common::launch::args().skip(1).any(|arg| arg == "--new-window");
     if !bin && !new_window && !desktop && single_marker().exists() && startup::hand_over_start() { return; }
     sh::init();
-    if !bin { pins::import_explorer_once(&pins::known_folders()); }
+    if !bin { pins::import_explorer_once_lazy(); }
     unsafe {
         // DPI awareness is declared in the manifest. The screen DPI is just the startup default.
         ui::init_scale();
@@ -207,9 +207,12 @@ fn main() {
                 None => { ShowWindow(win, SW_SHOWNORMAL); }
             });
             mark_place_ready(win);
+            if !listing::loading() && shellwin::should_register_dir(&cur_dir()) {
+                PostMessageW(win, wm::WM_SHELL_NAV, 0, 0);
+            }
             // a folder opened from another app came up behind the window in front: Windows refused it the foreground (#272)
             if IsIconic(win) == 0 && GetForegroundWindow() != win { winrust_common::fg::force(win); }
-            jump_list::refresh(); win
+            jump_list::refresh_on_startup(); win
         };
         let mut msg = std::mem::zeroed();
         while runtime_guard::next_message(&mut msg) {

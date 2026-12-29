@@ -62,6 +62,14 @@ fn notify_shell_if_needed(network_refresh: bool, dir: &Path, notify: impl FnOnce
     }
 }
 
+/// Runs deferred `IShellWindows` registration after startup placement (`apply_taskbar_relaunch` + `ShowWindow`)
+/// so `WM_CREATE` never blocks on out-of-process COM RPCs into `explorer.exe` while the taskbar is launching us.
+pub(crate) fn sync_shell_nav(h: HWND) {
+    if desk() || h.is_null() || !places::is_place_ready() { return; }
+    let dir = cur_dir();
+    notify_shell_if_needed(false, &dir, || shellwin::navigated(h as isize, &dir));
+}
+
 type Ready = (Option<std::time::SystemTime>, (usize, bool), Vec<Row>, Option<auto_view::FolderTemplate>);
 
 fn load_with(h: HWND, dir: PathBuf, ready: Option<Ready>) {
@@ -254,7 +262,8 @@ fn load_rows_inner(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, m
                 columns::sync_to_dir(h, &dir, &col_rows);
                 let col_w = columns::window();
                 let cur_focus = GetFocus();
-                if !col_w.is_null() && cur_focus != edit && !filter::is_edit_focused() && (!was_cols || cur_focus == old_active || cur_focus == main_list || cur_focus == glist || cur_focus == h) {
+                let active_win = GetForegroundWindow() == h;
+                if active_win && !col_w.is_null() && cur_focus != edit && !filter::is_edit_focused() && (!was_cols || cur_focus == old_active || cur_focus == main_list || cur_focus == glist || cur_focus == h) {
                     SetFocus(col_w);
                 }
             } else if !dual::is_temp_swapped() {
@@ -273,7 +282,11 @@ fn load_rows_inner(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, m
         }
     }
     unsafe { SetWindowTextW(edit, w(&address_text(&dir)).as_ptr()) };
-    notify_shell_if_needed(network_refresh, &dir, || shellwin::navigated(h as isize, &dir));
+    // Never make out-of-process IShellWindows COM RPCs into explorer.exe inside WM_CREATE before the window has
+    // its taskbar relaunch metadata and is shown; main.rs posts WM_SHELL_NAV once startup placement completes.
+    if places::is_place_ready() {
+        notify_shell_if_needed(network_refresh, &dir, || shellwin::navigated(h as isize, &dir));
+    }
     if !desk() {
         if !(thumbs && pc_page) {
             unsafe {

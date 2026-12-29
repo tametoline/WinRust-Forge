@@ -39,6 +39,10 @@ fn file() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is not available"))
 }
 
+pub(crate) fn file_path() -> Option<PathBuf> {
+    file().ok()
+}
+
 pub(crate) fn normalize(path: &Path) -> Option<PathBuf> {
     let text = path.to_str()?;
     if text.contains(['\r', '\n', '\0']) { return None; }
@@ -106,11 +110,16 @@ pub fn load(folders: &[KnownFolder]) -> Vec<PathBuf> {
 
 /// Fills a missing Quick access list from Windows Explorer's own pinned folders (#1109): Explorer's
 /// pins first, in Explorer's order, then the built-in folders not among them. Runs only while there
-/// is no list file yet, so a list the user already has (and every later edit) stays untouched.
-pub fn import_explorer_once(folders: &[KnownFolder]) {
+/// is no list file yet, avoiding `SHGetKnownFolderPath` + `is_dir` disk probes on ordinary launches.
+pub fn import_explorer_once_lazy() {
     let Ok(file) = file() else { return; };
+    import_explorer_once_with(&file, known_folders);
+}
+
+fn import_explorer_once_with(file: &Path, make_folders: impl FnOnce() -> Vec<KnownFolder>) {
     if file.exists() { return; }
-    let _ = import_explorer(&file, folders);
+    let folders = make_folders();
+    let _ = import_explorer(file, &folders);
 }
 
 fn import_explorer(file: &Path, folders: &[KnownFolder]) -> io::Result<()> {
@@ -282,5 +291,20 @@ mod tests {
         let mut v = list();
         assert!(!reorder(&mut v, 9, 0)); // gone meanwhile
         assert!(reorder(&mut v, 0, 99) && v.last() == Some(&PathBuf::from("a"))); // past the end: last
+    }
+
+    #[test]
+    fn import_explorer_once_with_skips_known_folders_when_file_exists() {
+        let dir = env::temp_dir().join(format!("rx-pins-lazy-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rust-explorer-pins.txt");
+        fs::write(&path, format!("{HEADER}\n")).unwrap();
+        let mut called = false;
+        import_explorer_once_with(&path, || {
+            called = true;
+            Vec::new()
+        });
+        assert!(!called, "known_folders must not be evaluated when pins file already exists");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

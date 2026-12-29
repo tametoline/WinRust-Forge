@@ -71,6 +71,44 @@ unsafe fn fill_flat(dc: HDC, r: RECT, c: u32, rad: i32) {
     GdipDeleteGraphics(g);
 }
 
+/// Strokes a 1 px anti-aliased rounded border strictly inside `r` (right / bottom exclusive) in `c`.
+pub(crate) unsafe fn stroke_rounded_rect(dc: HDC, r: RECT, c: u32, rad: i32) {
+    let rad = if winrust_common::style::style().square() { 0 } else { rad };
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    let (wd, ht) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+    if wd <= 1.0 || ht <= 1.0 { return; }
+    let mut g: *mut GpGraphics = ptr::null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        let prev = SetDCBrushColor(dc, c);
+        FrameRect(dc, &r, GetStockObject(DC_BRUSH) as HBRUSH);
+        SetDCBrushColor(dc, prev);
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    let (x, y, w, h) = (r.left as f32 + 0.5, r.top as f32 + 0.5, (wd - 1.0).max(1.0), (ht - 1.0).max(1.0));
+    let mut path: *mut GpPath = ptr::null_mut();
+    GdipCreatePath(FillModeAlternate, &mut path);
+    let d = (rad as f32).min(w).min(h);
+    if d <= 0.5 {
+        GdipAddPathRectangle(path, x, y, w, h);
+    } else {
+        GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+        GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+        GdipClosePathFigure(path);
+    }
+    let argb = 0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255);
+    let mut pen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(argb, 1.0, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+        GdipDrawPath(g, pen, path);
+        GdipDeletePen(pen);
+    }
+    GdipDeletePath(path);
+    GdipDeleteGraphics(g);
+}
+
 pub(crate) unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
     SetTextColor(dc, c);
     thread_local! { static WIDE: RefCell<Vec<u16>> = RefCell::new(Vec::with_capacity(128)); }

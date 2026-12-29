@@ -64,6 +64,7 @@ pub(crate) const WM_TAB_FOLDER_DROP: u32 = WM_APP + 62; // OLE drop of folder(s)
 pub(crate) const WM_DRIVES: u32 = WM_APP + 64; // background drive inventory/capacity/portable probe -> UI
 pub(crate) const WM_PARTNER_REFRESH: u32 = WM_APP + 65; // background dual-pane inactive folder poll -> UI
 pub(crate) const WM_HISTORY_REVERT_DONE: u32 = WM_APP + 66; // background history selective revert worker -> UI
+pub(crate) const WM_SHELL_NAV: u32 = WM_APP + 67; // deferred IShellWindows registration after startup window show
 
 /// Action dispatched when one or more folders are dropped onto the tab bar.
 #[derive(Debug, PartialEq, Eq)]

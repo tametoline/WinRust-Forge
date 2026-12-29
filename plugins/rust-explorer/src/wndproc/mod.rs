@@ -330,6 +330,7 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
             wm::WM_DRIVES => { ui::apply_drive_update(h, wm::DRIVES_UPDATE.take(wp)); 0 }
             wm::WM_PARTNER_REFRESH => { dual::apply_partner_refresh(h, wm::PARTNER_REFRESH.take(wp)); 0 }
             wm::WM_HISTORY_REVERT_DONE => { history::on_revert_done(h, wm::HISTORY_REVERT_DONE.take(wp)); 0 }
+            wm::WM_SHELL_NAV if !desk() => { listing::sync_shell_nav(h); 0 }
             WM_SELECT => { select_row(&wm::SELECT.take(wp)); 0 }
             WM_NET => {
                 let (request, p, result) = wm::NET.take(wp);

@@ -84,8 +84,43 @@ fn publish_both(dir: &Path, publish: impl FnMut(bool) -> bool) -> bool {
     published == [true, true]
 }
 
+/// Whether `dir` is a filesystem folder that `IShellWindows` should publish for `SHOpenFolderAndSelectItems`
+/// ("Show in folder"). Virtual pages (`This PC`, `Home`, `Network`, `Recycle Bin`, portable devices) cannot be
+/// targeted by `SHOpenFolderAndSelectItems` and failed desktop-PIDL parsing on every startup/reload.
+pub(crate) fn should_register_dir(dir: &Path) -> bool {
+    !dir.as_os_str().is_empty()
+        && !crate::no_folder(dir)
+        && !crate::is_bin(dir)
+        && !dir.starts_with(crate::sh::PORTABLE)
+}
+
+/// Revokes only this window's live registrations (leaving desktop resident stand-ins intact).
+/// Performs zero COM calls when no live registration exists.
+fn revoke_live() {
+    let live: Vec<Reg> = REG.with_borrow_mut(|rs| {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < rs.len() {
+            if rs[i].live {
+                out.push(rs.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        out
+    });
+    for r in live {
+        unsafe { let _ = r.sw.Revoke(r.cookie); }
+    }
+    DIR.lock().unwrap().clear();
+}
+
 pub fn navigated(hwnd: isize, dir: &Path) -> bool {
     if crate::desk() || hwnd == 0 { return false; }
+    if !should_register_dir(dir) {
+        revoke_live();
+        return true;
+    }
     publish_both(dir, |desktop_pidl| {
         // Take just this live registration out while calling COM. Leave resident stand-ins alone.
         let live = REG.with_borrow_mut(|rs| rs.iter().position(|r| r.live && r.desktop_pidl == desktop_pidl).map(|i| rs.swap_remove(i)));
@@ -328,6 +363,27 @@ mod tests {
         assert!(!super::navigated(0, target));
         assert!(!super::publish_both(target, |_| false));
         assert_eq!(super::DIR.lock().unwrap().as_str(), r"C:\Registered");
+        *super::DIR.lock().unwrap() = prev;
+    }
+
+    #[test]
+    fn should_register_dir_skips_virtual_and_empty_paths() {
+        use std::path::Path;
+        for skip in ["", crate::THIS_PC, crate::HOME, crate::NETWORK, crate::BIN, r"Portable devices\Phone"] {
+            assert!(!super::should_register_dir(Path::new(skip)), "virtual path should not register: {skip:?}");
+        }
+        for keep in [r"C:\", r"C:\Users\Demo", r"\\nas\share\docs"] {
+            assert!(super::should_register_dir(Path::new(keep)), "real folder should register: {keep:?}");
+        }
+    }
+
+    #[test]
+    fn navigated_on_virtual_dir_clears_dir_and_succeeds_without_com() {
+        let _lock = crate::wm::LISTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = super::DIR.lock().unwrap().clone();
+        *super::DIR.lock().unwrap() = r"C:\PreviouslyRegistered".into();
+        assert!(super::navigated(1, std::path::Path::new(crate::THIS_PC)));
+        assert!(super::DIR.lock().unwrap().is_empty());
         *super::DIR.lock().unwrap() = prev;
     }
 }

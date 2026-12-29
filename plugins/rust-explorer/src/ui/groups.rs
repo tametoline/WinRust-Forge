@@ -255,6 +255,7 @@ pub(crate) unsafe fn grouped_icons_draw(lp: LPARAM) -> LRESULT {
             if cd.dwItemType == overlays::LVCDI_ITEM {
                 if pc_tiles { return drive_tiles::draw_item(cd); }
                 overlays::record_painted_item(list, cd.nmcd.hdc, cd.nmcd.dwItemSpec);
+                overlays::paint_unfocused_sel_bg(cd);
             }
             CDRF_DODEFAULT as isize
         }
@@ -280,6 +281,7 @@ pub(crate) unsafe fn grouped_icons_draw(lp: LPARAM) -> LRESULT {
             if pc_tiles {
                 if let Some(mr) = marquee_rect_for(list) { draw_marquee(dc, cr, mr); }
             } else {
+                overlays::draw_unfocused_sel_borders_for(list, dc, clip, &items);
                 overlays::draw_link_arrows_for(list, dc, cr, clip, false, &items);
                 if !desk() && type_badges::on() { type_badges::draw_for(list, dc, cr, clip, &items); }
                 if !desk() { overlays::draw_label_dots_for(list, dc, cr, clip, &items); }

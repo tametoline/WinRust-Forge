@@ -106,6 +106,17 @@ pub(crate) unsafe fn draw_for(list: HWND, dc: HDC, cr: RECT, clip: RECT, items: 
     }
 }
 
+/// Read-only hit test: true when `pt` lies on any item's check box in `list`.
+pub(crate) unsafe fn hits(list: HWND, pt: POINT) -> bool {
+    if !on() { return false; }
+    let mut ht: LVHITTESTINFO = std::mem::zeroed();
+    ht.pt = pt;
+    let Ok(i) = usize::try_from(SendMessageW(list, LVM_HITTEST, 0, &mut ht as *mut _ as isize)) else { return false };
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut cr);
+    of(list, i, cr).is_some_and(|r| near(r, pt))
+}
+
 /// A press at `pt`: true if it was on a box, whose item then changed sides.
 pub(crate) unsafe fn press(list: HWND, pt: POINT) -> bool {
     let mut ht: LVHITTESTINFO = std::mem::zeroed();

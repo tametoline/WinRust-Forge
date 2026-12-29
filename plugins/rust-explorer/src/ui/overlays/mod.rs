@@ -1,6 +1,7 @@
 //! rust-explorer: custom-draw guards, painted-item tracking, and item overlays (shortcut arrows & check boxes, #2759).
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 
 pub(crate) mod checks;
 
@@ -294,6 +295,81 @@ pub(crate) unsafe fn draw_link_arrows_for(list: HWND, dc: HDC, cr: RECT, clip: R
     }
 }
 
+/// True when the native `SysListView32` theme (`DarkMode_Explorer` on dark themes or custom dark backgrounds)
+/// renders `LISS_SELECTEDNOTFOCUS` darker than / indistinguishable from `base` and needs explicit unfocused selection chrome.
+pub(crate) fn needs_unfocused_sel_paint(light_style: bool, base: u32) -> bool {
+    if !light_style {
+        return true;
+    }
+    let r = base & 0xFF;
+    let g = (base >> 8) & 0xFF;
+    let b = (base >> 16) & 0xFF;
+    (r * 299 + g * 587 + b * 114) / 1000 < 128
+}
+
+/// Fill and border colors for an unfocused selected item in dark-themed icon/thumbnail/list views.
+/// Slightly brighter than final target to compensate for `DarkMode_Explorer`'s subtle dark `LISS_SELECTEDNOTFOCUS` wash.
+pub(crate) fn unfocused_sel_colors(base: u32, text: u32, accent: u32) -> (u32, u32) {
+    let fill_c = mix(mix(base, text, 0.21), accent, 0.12);
+    let border_c = mix(mix(base, text, 0.38), accent, 0.24);
+    (fill_c, border_c)
+}
+
+/// Visual selection box for item `i` in icon/thumbnail/small-icon/list views.
+/// Trims `GROUP_HEAD_PAD` transparent top padding on grouped large icons so the highlight hugs the thumbnail and label.
+pub(crate) unsafe fn icon_item_sel_rect(list: HWND, i: usize) -> Option<RECT> {
+    let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+    if SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize) == 0 || !non_empty_rect(r) {
+        return None;
+    }
+    if SendMessageW(list, LVM_GETVIEW, 0, 0) as u32 == LV_VIEW_ICON {
+        let mut ir = RECT { left: LVIR_ICON as i32, ..std::mem::zeroed() };
+        if SendMessageW(list, LVM_GETITEMRECT, i, &mut ir as *mut _ as isize) != 0 {
+            let extra = (ir.bottom - ir.top) - (ir.right - ir.left);
+            if extra > 2 {
+                r.top = (r.top + extra).min(r.bottom.saturating_sub(1));
+            }
+        }
+    }
+    non_empty_rect(r).then_some(r)
+}
+
+#[inline]
+unsafe fn is_unfocused_selected_item(list: HWND, i: usize) -> bool {
+    !desk()
+        && GetFocus() != list
+        && needs_unfocused_sel_paint(winrust_common::style::style().light(), listbg())
+        && (SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32
+            & (LVIS_SELECTED | LVIS_DROPHILITED)) != 0
+}
+
+/// Paints the unfocused selection card fill underneath `SysListView32`'s icon and text during `CDDS_ITEMPREPAINT`.
+pub(crate) unsafe fn paint_unfocused_sel_bg(cd: &NMLVCUSTOMDRAW) {
+    let list = cd.nmcd.hdr.hwndFrom;
+    let i = cd.nmcd.dwItemSpec;
+    if !is_unfocused_selected_item(list, i) { return; }
+    let Some(r) = icon_item_sel_rect(list, i) else { return };
+    let (fill_c, _) = unfocused_sel_colors(listbg(), pal().text, pal().accent);
+    fill(cd.nmcd.hdc, r, fill_c, sc(6));
+}
+
+/// Draws a crisp 1 px rounded outline around every painted unfocused selected item during `CDDS_POSTPAINT`,
+/// replacing `DarkMode_Explorer`'s near-black `LISS_SELECTEDNOTFOCUS` edge without tinting thumbnails or text.
+pub(crate) unsafe fn draw_unfocused_sel_borders_for(list: HWND, dc: HDC, clip: RECT, items: &[usize]) {
+    if desk() || items.is_empty() || !non_empty_rect(clip) || GetFocus() == list { return; }
+    let base = listbg();
+    if !needs_unfocused_sel_paint(winrust_common::style::style().light(), base) { return; }
+    let (_, border_c) = unfocused_sel_colors(base, pal().text, pal().accent);
+    let rad = sc(6);
+    for &i in items {
+        let state = SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32;
+        if state & (LVIS_SELECTED | LVIS_DROPHILITED) == 0 { continue; }
+        let Some(r) = icon_item_sel_rect(list, i) else { continue };
+        if !rects_intersect(r, clip) { continue; }
+        stroke_rounded_rect(dc, r, border_c, rad);
+    }
+}
+
 /// Custom-draw handler for the ungrouped icon/thumbnail/list view: ignores layout/measurement notifications and
 /// active transitions, collects genuinely painted items, and paints overlays once on completed surface POSTPAINT.
 pub(crate) unsafe fn icon_list_draw(cd: &NMLVCUSTOMDRAW) -> LRESULT {
@@ -306,7 +382,10 @@ pub(crate) unsafe fn icon_list_draw(cd: &NMLVCUSTOMDRAW) -> LRESULT {
             (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize
         }
         CDDS_ITEMPREPAINT => {
-            if cd.dwItemType == LVCDI_ITEM { record_painted_item(list, cd.nmcd.hdc, cd.nmcd.dwItemSpec); }
+            if cd.dwItemType == LVCDI_ITEM {
+                record_painted_item(list, cd.nmcd.hdc, cd.nmcd.dwItemSpec);
+                paint_unfocused_sel_bg(cd);
+            }
             CDRF_DODEFAULT as isize
         }
         CDDS_POSTPAINT => {
@@ -318,6 +397,7 @@ pub(crate) unsafe fn icon_list_draw(cd: &NMLVCUSTOMDRAW) -> LRESULT {
             let clip = clip_rect(cd.nmcd.hdc, cr);
             #[cfg(test)]
             record_test_overlay_pass(items.len());
+            draw_unfocused_sel_borders_for(list, cd.nmcd.hdc, clip, &items);
             draw_link_arrows_for(list, cd.nmcd.hdc, cr, clip, false, &items);
             if !desk() && type_badges::on() { type_badges::draw_for(list, cd.nmcd.hdc, cr, clip, &items); }
             if !desk() { draw_label_dots_for(list, cd.nmcd.hdc, cr, clip, &items); }
@@ -424,5 +504,141 @@ mod tests {
         assert!(check.right < icon_x());
         checks::set(false);
         assert!(dot.right < icon_x());
+    }
+
+    #[test]
+    fn unfocused_sel_helpers_detect_dark_surfaces_and_brighten_colors() {
+        assert!(needs_unfocused_sel_paint(false, 0x0019_1919));
+        assert!(needs_unfocused_sel_paint(true, 0x0019_1919), "custom dark bg on light style");
+        assert!(!needs_unfocused_sel_paint(true, 0x00FF_FFFF));
+        let base = 0x0019_1919;
+        let (fill_c, border_c) = unfocused_sel_colors(base, 0x00FF_FFFF, 0x00FF_CD60);
+        let luma = |c: u32| ((c & 0xFF) * 299 + ((c >> 8) & 0xFF) * 587 + ((c >> 16) & 0xFF) * 114) / 1000;
+        assert!(luma(fill_c) > luma(base) + 30, "fill must stand out clearly above dark bg: {fill_c:#08x}");
+        assert!(luma(border_c) > luma(fill_c) + 20, "border must stand out clearly above fill: {border_c:#08x}");
+    }
+
+    #[test]
+    fn unfocused_multi_selection_is_visibly_painted_in_dark_icon_and_list_views() {
+        use windows_sys::Win32::UI::Controls::{
+            ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+            LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
+            LVM_SETIMAGELIST, LVM_SETVIEW, LV_VIEW_ICON, LV_VIEW_LIST, LV_VIEW_SMALLICON,
+            LVSIL_NORMAL, LVSIL_SMALL, LVS_ICON, LVS_SHOWSELALWAYS,
+        };
+        unsafe extern "system" fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if m == WM_NOTIFY {
+                let nm = &*(lp as *const NMHDR);
+                if nm.code == NM_CUSTOMDRAW {
+                    return icon_list_draw(&*(lp as *const NMLVCUSTOMDRAW));
+                }
+            }
+            DefWindowProcW(h, m, wp, lp)
+        }
+        unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_LISTVIEW_CLASSES,
+            });
+            init_scale();
+            gdiplus_start();
+            let inst = GetModuleHandleW(ptr::null());
+            let cls = w("RxUnfocusedSelPixelTest");
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(host_proc),
+                hInstance: inst,
+                lpszClassName: cls.as_ptr(),
+                ..std::mem::zeroed()
+            });
+            let host = CreateWindowExW(
+                0, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW,
+                -2000, -2000, 480, 320, ptr::null_mut(), ptr::null_mut(), inst, ptr::null(),
+            );
+            assert!(!host.is_null());
+            let list = CreateWindowExW(
+                0, w("SysListView32").as_ptr(), ptr::null(),
+                WS_CHILD | WS_VISIBLE | LVS_ICON | LVS_SHOWSELALWAYS,
+                0, 0, 460, 280, host, 1 as _, inst, ptr::null(),
+            );
+            assert!(!list.is_null());
+            assert_ne!(windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus(), list);
+            SetWindowTheme(list, w("DarkMode_Explorer").as_ptr(), ptr::null());
+            let base = listbg();
+            SendMessageW(list, LVM_SETBKCOLOR, 0, base as isize);
+            SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, base as isize);
+            SendMessageW(list, LVM_SETTEXTCOLOR, 0, pal().text as isize);
+            let himl_big = ImageList_Create(48, 48, ILC_COLOR32, 3, 1);
+            let himl_sm = ImageList_Create(16, 16, ILC_COLOR32, 3, 1);
+            SendMessageW(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl_big as isize);
+            SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, himl_sm as isize);
+            let mut col = LVCOLUMNW { mask: LVCF_WIDTH, cx: 140, ..std::mem::zeroed() };
+            SendMessageW(list, LVM_INSERTCOLUMNW, 0, &mut col as *mut _ as isize);
+            for (idx, name) in ["alpha.png", "beta.png", "gamma.png"].iter().enumerate() {
+                let mut wide = w(name);
+                let mut it = LVITEMW {
+                    mask: LVIF_TEXT,
+                    iItem: idx as i32,
+                    pszText: wide.as_mut_ptr(),
+                    ..std::mem::zeroed()
+                };
+                SendMessageW(list, LVM_INSERTITEMW, 0, &mut it as *mut _ as isize);
+            }
+            for &sel_idx in &[0usize, 2usize] {
+                let it = LVITEMW { stateMask: LVIS_SELECTED, state: LVIS_SELECTED, ..std::mem::zeroed() };
+                SendMessageW(list, LVM_SETITEMSTATE, sel_idx, &it as *const _ as isize);
+            }
+
+            let luma_bgra = |p: u32| -> i32 {
+                let b = (p & 0xFF) as i32;
+                let g = ((p >> 8) & 0xFF) as i32;
+                let r = ((p >> 16) & 0xFF) as i32;
+                (r * 299 + g * 587 + b * 114) / 1000
+            };
+
+            for (label, view) in [("ICON", LV_VIEW_ICON), ("SMALLICON", LV_VIEW_SMALLICON), ("LIST", LV_VIEW_LIST)] {
+                SendMessageW(list, LVM_SETVIEW, view as usize, 0);
+                let (w_px, h_px) = (460i32, 280i32);
+                let dc = CreateCompatibleDC(ptr::null_mut());
+                let mut bi: BITMAPINFO = std::mem::zeroed();
+                bi.bmiHeader = BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w_px,
+                    biHeight: -h_px,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..std::mem::zeroed()
+                };
+                let mut bits = ptr::null_mut();
+                let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+                let old = SelectObject(dc, bmp);
+                fill_rect_solid(dc, &rc(0, 0, w_px, h_px), base);
+                SendMessageW(list, WM_PRINTCLIENT, dc as usize, (PRF_CLIENT | PRF_ERASEBKGND) as isize);
+                let pixels = std::slice::from_raw_parts(bits as *const u32, (w_px * h_px) as usize);
+
+                let sample = |i: usize| {
+                    let r = icon_item_sel_rect(list, i).expect("item rect");
+                    let px_at = |x: i32, y: i32| pixels[(y.clamp(0, h_px - 1) * w_px + x.clamp(0, w_px - 1)) as usize];
+                    let edge = px_at((r.left + r.right) / 2, r.top);
+                    let fill_pt = px_at(r.left + 2, r.top + 2);
+                    (r, edge, fill_pt)
+                };
+                let (_r0, e0, f0) = sample(0);
+                let (_r1, e1, f1) = sample(1);
+                let (_r2, e2, f2) = sample(2);
+                if needs_unfocused_sel_paint(winrust_common::style::style().light(), base) {
+                    assert!(luma_bgra(e0) > luma_bgra(e1) + 25, "{label}: selected item 0 border must be visibly brighter");
+                    assert!(luma_bgra(e2) > luma_bgra(e1) + 25, "{label}: selected item 2 border must be visibly brighter");
+                    assert!(luma_bgra(f0) > luma_bgra(f1) + 15, "{label}: selected item 0 fill must be visibly brighter");
+                    assert!(luma_bgra(f2) > luma_bgra(f1) + 15, "{label}: selected item 2 fill must be visibly brighter");
+                }
+                SelectObject(dc, old);
+                DeleteObject(bmp);
+                DeleteDC(dc);
+            }
+            DestroyWindow(host);
+            ImageList_Destroy(himl_big);
+            ImageList_Destroy(himl_sm);
+        }
     }
 }
