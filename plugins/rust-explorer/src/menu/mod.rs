@@ -27,6 +27,7 @@ struct Entry {
     sep: bool,
     sub: bool,
     off: bool, // greyed out: shown, but nothing to do now
+    accel: Option<char>, // optional single-key menu mnemonic (e.g. 'a' for Copy path)
 }
 
 thread_local! {
@@ -60,7 +61,7 @@ unsafe fn insert(m: HMENU, id: usize, label: &str, glyph: &'static str, checked:
 #[allow(clippy::too_many_arguments)]
 unsafe fn insert_as(m: HMENU, id: usize, label: &str, glyph: &'static str, checked: bool, sep: bool, sub: HMENU, off: bool) {
     let label: Vec<u16> = label.encode_utf16().chain([0]).collect();
-    let mut e = Box::new(Entry { msaa_sig: 0xAA0D_F00D, msaa_len: label.len() as u32 - 1, msaa_text: ptr::null(), label, glyph, checked, shell: false, default: false, bitmap: ptr::null_mut(), icon: None, width: None, checkmarks: [ptr::null_mut(); 2], sep, sub: !sub.is_null(), off });
+    let mut e = Box::new(Entry { msaa_sig: 0xAA0D_F00D, msaa_len: label.len() as u32 - 1, msaa_text: ptr::null(), label, glyph, checked, shell: false, default: false, bitmap: ptr::null_mut(), icon: None, width: None, checkmarks: [ptr::null_mut(); 2], sep, sub: !sub.is_null(), off, accel: None });
     e.msaa_text = e.label.as_ptr();
     let mut mi: MENUITEMINFOW = std::mem::zeroed();
     mi.cbSize = size_of::<MENUITEMINFOW>() as u32;
@@ -83,6 +84,13 @@ unsafe fn insert_as(m: HMENU, id: usize, label: &str, glyph: &'static str, check
 
 pub unsafe fn item(m: HMENU, id: usize, glyph: &'static str, label: &str, checked: bool) {
     insert(m, id, label, glyph, checked, false, std::ptr::null_mut());
+}
+
+/// Inserts a menu row bound to a single-key `WM_MENUCHAR` accelerator (e.g. `'a'` for Right-click -> A -> Copy path).
+pub unsafe fn item_accel(m: HMENU, id: usize, glyph: &'static str, label: &str, accel: char) {
+    insert(m, id, label, glyph, false, false, std::ptr::null_mut());
+    let key = accel.to_lowercase().next();
+    ITEMS.with_borrow_mut(|v| if let Some(e) = v.last_mut() { e.accel = key; });
 }
 
 /// An item with a picture of its own (a 32-bit bitmap, e.g. a program's icon) in the place of the glyph. The caller deletes the bitmap
@@ -223,7 +231,7 @@ pub unsafe fn init_shell_popup(m: HMENU) {
             checked: false, shell: true, default: mi.fState & MFS_DEFAULT != 0,
             bitmap: mi.hbmpItem, icon: None, width: None,
             checkmarks: [mi.hbmpUnchecked, mi.hbmpChecked],
-            sep, sub: !mi.hSubMenu.is_null(),
+            sep, sub: !mi.hSubMenu.is_null(), accel: None,
         });
         mi.fMask = MIIM_FTYPE | MIIM_DATA | MIIM_BITMAP;
         mi.fType |= MFT_OWNERDRAW;
@@ -265,9 +273,19 @@ fn accelerator(label: &[u16]) -> Option<u16> {
     None
 }
 
-/// Native menus otherwise leave WM_MENUCHAR to the owner for themed rows with an & accelerator.
+fn normalize_menu_key(pressed: u16) -> Option<char> {
+    let ch = char::from_u32(pressed as u32)?;
+    let normalized = match ch {
+        '\u{FF21}'..='\u{FF3A}' => char::from_u32(ch as u32 - 0xFF21 + 'a' as u32)?,
+        '\u{FF41}'..='\u{FF5A}' => char::from_u32(ch as u32 - 0xFF41 + 'a' as u32)?,
+        _ => ch.to_lowercase().next()?,
+    };
+    Some(normalized)
+}
+
+/// Native menus otherwise leave WM_MENUCHAR to the owner for owner-drawn rows with an accelerator.
 pub unsafe fn menu_char(m: HMENU, pressed: u16) -> Option<LRESULT> {
-    let key = char::from_u32(pressed as u32)?.to_lowercase().next()?;
+    let key = normalize_menu_key(pressed)?;
     let mut hi = None;
     let mut hits = Vec::new();
     for pos in 0..GetMenuItemCount(m).max(0) as u32 {
@@ -276,7 +294,13 @@ pub unsafe fn menu_char(m: HMENU, pressed: u16) -> Option<LRESULT> {
         if mi.fState & MFS_HILITE != 0 { hi = Some(pos); }
         if mi.fState & MFS_DISABLED != 0 { continue; }
         let Some(e) = ours(ODT_MENU, mi.dwItemData) else { continue };
-        if e.shell && accelerator(parts(e).0).and_then(|c| char::from_u32(c as u32)).and_then(|c| c.to_lowercase().next()) == Some(key) {
+        let matched = e.accel == Some(key)
+            || (e.shell
+                && accelerator(parts(e).0)
+                    .and_then(|c| char::from_u32(c as u32))
+                    .and_then(|c| c.to_lowercase().next())
+                    == Some(key));
+        if matched {
             hits.push(pos);
         }
     }
@@ -296,6 +320,26 @@ unsafe fn bitmap_info(bitmap: HBITMAP) -> Option<BITMAP> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_char_executes_explicit_accel_case_insensitively_and_fullwidth() {
+        unsafe {
+            let m = CreatePopupMenu();
+            item(m, 1, "", "コピー", false);
+            item_accel(m, 2, "", "パスのコピー\tA", 'a');
+            item(m, 3, "", "削除", false);
+
+            let expected = (1u32 | (MNC_EXECUTE << 16)) as LRESULT;
+            assert_eq!(menu_char(m, b'a' as u16), Some(expected));
+            assert_eq!(menu_char(m, b'A' as u16), Some(expected));
+            assert_eq!(menu_char(m, '\u{FF41}' as u16), Some(expected)); // fullwidth 'ａ'
+            assert_eq!(menu_char(m, '\u{FF21}' as u16), Some(expected)); // fullwidth 'Ａ'
+            assert_eq!(menu_char(m, b'z' as u16), None);
+
+            DestroyMenu(m);
+            ITEMS.with_borrow_mut(Vec::clear);
+        }
+    }
 
     #[test]
     fn secondary_popup_measures_rows_at_its_own_scale() {

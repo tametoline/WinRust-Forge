@@ -194,7 +194,14 @@ fn read_sorted(dir: &PathBuf, (col, asc): (usize, bool), complete: bool) -> Resu
             // a link's own marks count, not its target's: "Documents and Settings" is hidden, Users is not
             let shown = !desk() && SHOW_HIDDEN.load(Relaxed);
             if m.as_ref().is_some_and(|m| concealed(m.file_attributes(), shown, SHOW_SYSTEM.load(Relaxed))) { continue; }
-            let m = if m.as_ref().is_none_or(|m| m.is_symlink() || (m.file_attributes() & 0x400 != 0)) {
+            let raw_attrs = m.as_ref().map_or(0, |m| m.file_attributes());
+            if (raw_attrs & 0x410) == 0x410 {
+                // FILE_ATTRIBUTE_DIRECTORY (0x10) | FILE_ATTRIBUTE_REPARSE_POINT (0x400): probe off the UI thread.
+                junction::probe_reparse_dir(&e.path());
+            } else if (raw_attrs & 0x10) != 0 && junction::has_any() {
+                junction::record_junction(&e.path(), false);
+            }
+            let m = if m.as_ref().is_none_or(|m| m.is_symlink() || (raw_attrs & 0x400 != 0)) {
                 fs::metadata(e.path()).ok().or(m)
             } else {
                 m

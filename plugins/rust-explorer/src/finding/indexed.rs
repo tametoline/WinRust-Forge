@@ -105,8 +105,12 @@ fn matches_in(dir: &Path, q: &str) -> Option<(Vec<(usize, String)>, bool)> {
 
 fn hit(path: &str) -> Option<Row> {
     let m = fs::symlink_metadata(path).ok()?; // of a link itself, as a walk sees it
+    let attrs = m.file_attributes();
+    if (attrs & 0x410) == 0x410 {
+        junction::probe_reparse_dir(Path::new(path));
+    }
     let mut r = row(path.to_string(), Some(&m));
-    r.dir = m.file_attributes() & 0x10 != 0; // FILE_ATTRIBUTE_DIRECTORY
+    r.dir = attrs & 0x10 != 0; // FILE_ATTRIBUTE_DIRECTORY
     if r.dir { r.size = SIZE_UNKNOWN; }
     Some(r)
 }

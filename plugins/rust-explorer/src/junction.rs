@@ -7,11 +7,14 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     ptr,
-    sync::{OnceLock, RwLock},
+    sync::{
+        OnceLock, RwLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 use windows_sys::Win32::{
@@ -31,29 +34,69 @@ const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
 const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
 const FILE_SUPPORTS_REPARSE_POINTS: u32 = 0x0000_0080;
 
-static ROW_CACHE: OnceLock<RwLock<HashMap<String, (u64, bool)>>> = OnceLock::new();
+static JUNCTIONS: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+static HAS_ANY: AtomicBool = AtomicBool::new(false);
 static VOL_CACHE: OnceLock<RwLock<HashMap<String, bool>>> = OnceLock::new();
 
-fn row_cache() -> &'static RwLock<HashMap<String, (u64, bool)>> {
-    ROW_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn junctions() -> &'static RwLock<HashSet<String>> {
+    JUNCTIONS.get_or_init(|| RwLock::new(HashSet::new()))
 }
 
 fn vol_cache() -> &'static RwLock<HashMap<String, bool>> {
     VOL_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// Clears cached junction-detection flags (called on F5 refresh or after creating a junction).
+fn norm_cache_key(p: &Path) -> Option<String> {
+    Some(strip_prefix_and_normalize(p)?.to_lowercase())
+}
+
+/// Fast lock-free check: `true` if at least one NTFS junction has been observed in this session.
+pub(crate) fn has_any() -> bool {
+    HAS_ANY.load(Relaxed)
+}
+
+/// Clears cached junction-detection flags (called on F5 refresh; repopulated by worker thread on reload).
 pub(crate) fn clear_cache() {
-    if let Ok(mut g) = row_cache().write() {
+    HAS_ANY.store(false, Relaxed);
+    if let Ok(mut g) = junctions().write() {
         g.clear();
     }
 }
 
-fn invalidate_path(p: &Path) {
-    let key = p.to_string_lossy().to_lowercase();
-    if let Ok(mut g) = row_cache().write() {
-        g.remove(&key);
+/// Records or clears a confirmed NTFS junction path in the in-memory set (never touches disk).
+pub(crate) fn record_junction(p: &Path, is_junction: bool) {
+    if !is_junction && !HAS_ANY.load(Relaxed) {
+        return;
     }
+    let Some(key) = norm_cache_key(p) else {
+        return;
+    };
+    if is_junction {
+        if let Ok(mut g) = junctions().write() {
+            if g.len() >= 4096 {
+                g.clear();
+            }
+            g.insert(key);
+            HAS_ANY.store(true, Relaxed);
+        }
+    } else {
+        // Avoid taking a write lock on ordinary directories unless this path was previously recorded.
+        let present = junctions().read().is_ok_and(|g| g.contains(&key));
+        if present && let Ok(mut g) = junctions().write() {
+            g.remove(&key);
+            HAS_ANY.store(!g.is_empty(), Relaxed);
+        }
+    }
+}
+
+/// Worker-thread probe for a directory whose `WIN32_FIND_DATA` already has `FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT`.
+/// Resolves whether it is an NTFS mount point (`IO_REPARSE_TAG_MOUNT_POINT`) and caches the result so UI painting does zero disk I/O.
+pub(crate) fn probe_reparse_dir(path: &Path) {
+    if strip_prefix_and_normalize(path).is_none() {
+        return;
+    }
+    let is_junc = read_target_open_reparse(path).is_some();
+    record_junction(path, is_junc);
 }
 
 fn strip_prefix_and_normalize(path: &Path) -> Option<String> {
@@ -309,18 +352,12 @@ pub(crate) fn create_junction(target: &Path, dest_dir: &Path) -> Result<PathBuf,
         }
     }
 
-    invalidate_path(&link_path);
+    record_junction(&link_path, true);
     Ok(link_path)
 }
 
-/// Resolves the destination folder of an NTFS directory junction, or `None` if `path` is not a junction.
-pub(crate) fn read_target(path: &Path) -> Option<PathBuf> {
-    let meta = crate::exact::symlink_metadata(path).ok()?;
-    let attrs = meta.file_attributes();
-    let want = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
-    if (attrs & want) != want {
-        return None;
-    }
+/// Opens a known reparse-point directory and decodes its `IO_REPARSE_TAG_MOUNT_POINT` target.
+fn read_target_open_reparse(path: &Path) -> Option<PathBuf> {
     let exact_p = crate::exact::exact(path);
     let path_w = w(&exact_p.to_string_lossy());
     unsafe {
@@ -356,9 +393,21 @@ pub(crate) fn read_target(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Fast cached predicate used during painting (Details, Icons, Columns, Desktop) to draw the green junction arrow.
-pub(crate) fn is_junction_row(dir: Option<&Path>, name: &str, mtime: u64) -> bool {
-    if name.is_empty() || is_special_row(name) {
+/// Resolves the destination folder of an NTFS directory junction, or `None` if `path` is not a junction.
+pub(crate) fn read_target(path: &Path) -> Option<PathBuf> {
+    let meta = crate::exact::symlink_metadata(path).ok()?;
+    let attrs = meta.file_attributes();
+    let want = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+    if (attrs & want) != want {
+        return None;
+    }
+    read_target_open_reparse(path)
+}
+
+/// Pure in-memory predicate used during UI painting (Details, Icons, Columns, Desktop) to draw the green junction arrow.
+/// Performs ZERO disk I/O on the UI thread; junctions are probed on worker threads during directory enumeration.
+pub(crate) fn is_junction_row(dir: Option<&Path>, name: &str, _mtime: u64) -> bool {
+    if !HAS_ANY.load(Relaxed) || name.is_empty() || is_special_row(name) {
         return false;
     }
     let p = Path::new(name);
@@ -372,24 +421,10 @@ pub(crate) fn is_junction_row(dir: Option<&Path>, name: &str, mtime: u64) -> boo
     } else {
         return false;
     };
-    if strip_prefix_and_normalize(&full).is_none() {
+    let Some(key) = norm_cache_key(&full) else {
         return false;
-    }
-    let key = full.to_string_lossy().to_lowercase();
-    if let Ok(g) = row_cache().read()
-        && let Some(&(cached_t, is_junc)) = g.get(&key)
-        && cached_t == mtime
-    {
-        return is_junc;
-    }
-    let is_junc = read_target(&full).is_some();
-    if let Ok(mut g) = row_cache().write() {
-        if g.len() >= 4096 {
-            g.clear();
-        }
-        g.insert(key, (mtime, is_junc));
-    }
-    is_junc
+    };
+    junctions().read().is_ok_and(|g| g.contains(&key))
 }
 
 // ---------- Localized labels (all 14 Explorer languages) ----------
@@ -539,6 +574,13 @@ mod tests {
         let j2 = create_junction(&src, &dest).expect("creates numbered junction");
         assert_eq!(j2, dest.join("SourceFolder (2)"));
         assert!(is_junction_row(Some(&dest), "SourceFolder (2)", 123));
+
+        // 2b. Cache-only UI lookup never hits disk until worker-thread probe_reparse_dir runs
+        clear_cache();
+        assert!(!is_junction_row(Some(&dest), "SourceFolder", 123));
+        probe_reparse_dir(&j1);
+        assert!(is_junction_row(Some(&dest), "SourceFolder", 123));
+        assert!(!is_junction_row(Some(&dest), "SourceFolder (2)", 123));
 
         // 3. Removing the junctions leaves source folder & sentinel intact
         fs::remove_dir(&j1).unwrap();

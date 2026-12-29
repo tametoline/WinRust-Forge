@@ -655,7 +655,7 @@ pub(crate) unsafe fn activate_partner(h: HWND) -> bool {
     });
     filter::on_dir_changed(h, &dir);
     if filter::can_filter_dir(&dir) {
-        filter::set_full_rows(&dir, &rows);
+        filter::note_rows(&dir, &rows);
     }
     filter::sync_visibility(h);
     let col_mode = thumbs && viewmode::columns() && columns::eligible(&dir);

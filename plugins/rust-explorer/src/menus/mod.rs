@@ -18,19 +18,35 @@ pub(super) fn new_menu(h: HWND, at: Option<POINT>) {
     }
 }
 
+/// `(path, folder_name)` copied from a tab context menu; `None` for virtual places (`PC`, `Home`, `Network`, Recycle Bin).
+fn tab_copy_texts(dir: &Path) -> Option<(String, String)> {
+    if dir.as_os_str().is_empty() || no_folder(dir) || is_bin(dir) {
+        return None;
+    }
+    let path = dir.to_string_lossy().into_owned();
+    let name = label(dir);
+    Some((path, name))
+}
+
 /// Context menu opened by right-clicking tab `idx` in the tab bar.
 pub(super) fn tab_context_menu(h: HWND, idx: usize) {
     let info = ST.with_borrow(|st| {
         let tab = st.tabs.get(idx)?;
+        let dir = if idx == st.active && !st.dir.as_os_str().is_empty() {
+            st.dir.clone()
+        } else {
+            tab.dir.clone()
+        };
         let len = st.tabs.len();
         let has_other_unpinned = st
             .tabs
             .iter()
             .enumerate()
             .any(|(i, t)| i != idx && !t.pinned);
-        Some((tab.pinned, len, has_other_unpinned))
+        Some((tab.pinned, len, has_other_unpinned, dir))
     });
-    let Some((pinned, len, has_other_unpinned)) = info else { return };
+    let Some((pinned, len, has_other_unpinned, dir)) = info else { return };
+    let copy_texts = tab_copy_texts(&dir);
     let in_split = dual::is_in_pair(idx);
     let id = unsafe {
         let m = CreatePopupMenu();
@@ -152,6 +168,48 @@ pub(super) fn tab_context_menu(h: HWND, idx: usize) {
                 false,
             );
         }
+        if copy_texts.is_some() {
+            menu::sep(m);
+            let copy_path_txt = format!("{}\tA", t!(
+                "Копировать путь",
+                "Copy path",
+                ja: "パスをコピー",
+                pt: "Copiar caminho",
+                zh: "复制路径",
+                es: "Copiar ruta",
+                de: "Pfad kopieren",
+                fr: "Copier le chemin",
+                tr: "Yolu kopyala",
+                tw: "複製路徑",
+                ko: "경로 복사",
+                uk: "Копіювати шлях",
+                ar: "نسخ المسار",
+                pl: "Kopiuj ścieżkę"
+            ));
+            menu::item_accel(m, 7, "\u{E71B}", &copy_path_txt, 'a');
+            menu::item(
+                m,
+                8,
+                "\u{E8B7}",
+                t!(
+                    "Копировать имя папки",
+                    "Copy folder name",
+                    ja: "フォルダー名をコピー",
+                    pt: "Copiar nome da pasta",
+                    zh: "复制文件夹名称",
+                    es: "Copiar nombre de carpeta",
+                    de: "Ordnernamen kopieren",
+                    fr: "Copier le nom du dossier",
+                    tr: "Klasör adını kopyala",
+                    tw: "複製資料夾名稱",
+                    ko: "폴더 이름 복사",
+                    uk: "Копіювати назву теки",
+                    ar: "نسخ اسم المجلد",
+                    pl: "Kopiuj nazwę folderu"
+                ),
+                false,
+            );
+        }
         menu::sep(m);
         menu::item(
             m,
@@ -208,6 +266,8 @@ pub(super) fn tab_context_menu(h: HWND, idx: usize) {
         4 => tab_detach(h, idx),
         5 => tab_close_at(h, idx),
         6 => tab_close_others(h, idx),
+        7 => if let Some((path, _)) = copy_texts && let Err(e) = sh::clip_text(h, &path) { warn(h, &e.message()); },
+        8 => if let Some((_, name)) = copy_texts && let Err(e) = sh::clip_text(h, &name) { warn(h, &e.message()); },
         _ => {}
     }
 }
@@ -412,7 +472,7 @@ pub(super) fn quick_menu(h: HWND, paths: &[PathBuf], extra: &[(u32, &str)], gdri
         menu::sep(m);
         add(MENU_CUT, "\u{E8C6}", t!("Вырезать", "Cut", ar: "قص", ja: "切り取り", pt: "Recortar", zh: "剪切", es: "Cortar", de: "Ausschneiden", fr: "Couper", tw: "剪下", uk: "Вирізати", pl: "Wytnij"));
         add(MENU_COPY, "\u{E8C8}", t!("Копировать", "Copy", ar: "نسخ", ja: "コピー", pt: "Copiar", zh: "复制", es: "Copiar", de: "Kopieren", fr: "Copier", tr: "Kopyala", tw: "複製", uk: "Копіювати", pl: "Kopiuj"));
-        add(MENU_COPY_PATH, "\u{E71B}", copy_path_label());
+        menu::item_accel(m, MENU_COPY_PATH as usize, "\u{E71B}", &format!("{}\tA", copy_path_label()), 'a');
         let share_entries = share::append_submenu(m, paths);
         if shortcut {
             add(MENU_SHORTCUT, "\u{E71B}", create_shortcut_label()); // Windows' own is in the long menu only (#1888)
@@ -482,6 +542,31 @@ fn run_verb(h: HWND, path: &Path, verb: &str) {
 /// stays `dir`: the desktop also shows the public desktop's items, whose own folder needs an administrator.
 fn item_folder<'a>(dir: &'a Path, item: &'a Path, searching: bool) -> &'a Path {
     if searching { item.parent().unwrap_or(dir) } else { dir }
+}
+
+#[cfg(test)]
+#[test]
+fn tab_copy_texts_returns_path_and_folder_name_only_for_real_folders() {
+    assert_eq!(
+        tab_copy_texts(Path::new(r"C:\Users\example\Pictures")),
+        Some((r"C:\Users\example\Pictures".into(), "Pictures".into()))
+    );
+    assert_eq!(
+        tab_copy_texts(Path::new(r"F:\Projects\IS3_BAT")),
+        Some((r"F:\Projects\IS3_BAT".into(), "IS3_BAT".into()))
+    );
+    assert_eq!(
+        tab_copy_texts(Path::new(r"C:\")),
+        Some((r"C:\".into(), r"C:\".into()))
+    );
+    assert_eq!(
+        tab_copy_texts(Path::new(r"\\server\share\sub")),
+        Some((r"\\server\share\sub".into(), "sub".into()))
+    );
+    assert_eq!(tab_copy_texts(Path::new(THIS_PC)), None);
+    assert_eq!(tab_copy_texts(Path::new(HOME)), None);
+    assert_eq!(tab_copy_texts(Path::new(NETWORK)), None);
+    assert_eq!(tab_copy_texts(Path::new(BIN)), None);
 }
 
 #[cfg(test)]

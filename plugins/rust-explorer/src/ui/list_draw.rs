@@ -238,16 +238,14 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 let r = st.rows.get(i)?;
                 let is_fav = drives && is_pc_favorite(r);
                 let fetch = (r.icon < 0 && !r.hdr).then(|| (st.dir.clone(), r.name.clone(), r.dir));
-                let full_path = (!r.hdr).then(|| crate::exact::row_path(&st.dir, &r.name));
-                let label_color = if r.dir && !r.hdr && (!drives || is_fav) {
-                    full_path.as_deref().and_then(labels::color)
-                } else {
-                    None
-                };
-                let item_marked = !drives && !r.hdr && !crate::is_special_row(&r.name)
-                    && full_path.as_deref().is_some_and(crate::marks::is_marked);
+                let need_label = r.dir && !r.hdr && (!drives || is_fav) && labels::has_any();
                 let can_mark = !drives && !r.hdr && !crate::is_special_row(&r.name);
-                let clip = if !clipcue::any() { clipcue::NONE } else { full_path.as_deref().map_or(clipcue::NONE, clipcue::state) };
+                let need_mark = can_mark && crate::marks::has_any();
+                let need_clip = !r.hdr && clipcue::any();
+                let full_path = (need_label || need_mark || need_clip).then(|| crate::exact::row_path(&st.dir, &r.name));
+                let label_color = if need_label { full_path.as_deref().and_then(labels::color) } else { None };
+                let item_marked = need_mark && full_path.as_deref().is_some_and(crate::marks::is_marked);
+                let clip = if !need_clip { clipcue::NONE } else { full_path.as_deref().map_or(clipcue::NONE, clipcue::state) };
                 Some((r.name.clone(), r.dir, r.shown_time(), r.size, r.icon, r.hdr, is_fav, fetch, label_color, item_marked, can_mark, clip))
             });
             let Some((name, is_dir, time, size, mut icon, hdr, is_fav, fetch, label_color, item_marked, can_mark, clip)) = row else { return CDRF_DODEFAULT as isize };

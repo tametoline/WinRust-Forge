@@ -46,6 +46,8 @@ struct MarkStore {
 
 static STORE: OnceLock<RwLock<MarkStore>> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(true);
+static HAS_ITEMS: AtomicBool = AtomicBool::new(false);
+static LOADED: AtomicBool = AtomicBool::new(false);
 #[cfg(not(test))]
 static ENABLED_INIT: OnceLock<()> = OnceLock::new();
 
@@ -173,10 +175,13 @@ pub(crate) fn reload() {
     {
         ENABLED.store(load_enabled_in(&enabled_file()), Relaxed);
         if let Ok(fresh) = read_marks_in(&marks_file()) {
+            let any = !fresh.is_empty();
             if let Ok(mut g) = store().write() {
                 g.items = fresh;
                 g.loaded = true;
             }
+            HAS_ITEMS.store(any, Relaxed);
+            LOADED.store(true, Relaxed);
         }
     }
 }
@@ -184,11 +189,19 @@ pub(crate) fn reload() {
 fn ensure_loaded() {
     #[cfg(not(test))]
     {
-        let loaded = store().read().map_or(true, |g| g.loaded);
-        if !loaded {
+        if !LOADED.load(Relaxed) {
             reload();
         }
     }
+}
+
+/// Fast lock-free check: `true` when blue diamond markers are enabled AND at least one item is marked.
+pub(crate) fn has_any() -> bool {
+    if !on() {
+        return false;
+    }
+    ensure_loaded();
+    HAS_ITEMS.load(Relaxed)
 }
 
 /// View menu toggle label for blue diamond markers.
@@ -253,10 +266,9 @@ pub(crate) fn sort_chip_name() -> &'static str {
 
 /// True when `path` currently has a blue diamond mark (always `false` when the feature is turned off).
 pub(crate) fn is_marked(path: &Path) -> bool {
-    if !on() {
+    if !has_any() {
         return false;
     }
-    ensure_loaded();
     let Ok(g) = store().read() else { return false };
     if g.items.is_empty() {
         return false;
@@ -267,10 +279,9 @@ pub(crate) fn is_marked(path: &Path) -> bool {
 
 /// Fast row lookup used during sorting; handles both relative row names (`dir = Some`) and absolute rows (`dir = None`).
 pub(crate) fn is_row_marked(dir: Option<&Path>, name: &str) -> bool {
-    if !on() {
+    if !has_any() {
         return false;
     }
-    ensure_loaded();
     let Ok(g) = store().read() else { return false };
     if g.items.is_empty() {
         return false;
@@ -303,22 +314,28 @@ pub(crate) fn toggle_path(owner: HWND, path: &Path) -> bool {
             true
         };
         let _ = write_marks_in(&marks_file(), &map);
+        let any = !map.is_empty();
         if let Ok(mut g) = store().write() {
             g.items = map;
             g.loaded = true;
         }
+        HAS_ITEMS.store(any, Relaxed);
+        LOADED.store(true, Relaxed);
         added
     };
     #[cfg(test)]
     let now_marked = {
         let mut g = store().write().unwrap_or_else(|e| e.into_inner());
         g.loaded = true;
-        if g.items.remove(&key).is_some() {
+        let added = if g.items.remove(&key).is_some() {
             false
         } else {
             g.items.insert(key, path.to_string_lossy().into_owned());
             true
-        }
+        };
+        HAS_ITEMS.store(!g.items.is_empty(), Relaxed);
+        LOADED.store(true, Relaxed);
+        added
     };
     if !owner.is_null() {
         broadcast(owner);
@@ -705,10 +722,14 @@ pub(crate) unsafe fn draw_icon_for_items(list: HWND, dc: HDC, cr: RECT, clip: RE
     }
     let hot_row = ui::row_hot();
     let bg = ui::listbg();
+    let any_marked = has_any();
     for &i in items {
-        let Some(path) = row_mark_target(i) else { continue };
-        let marked = is_marked(&path);
         let is_hot = hot_row == i as isize;
+        if !any_marked && !is_hot {
+            continue;
+        }
+        let Some(path) = row_mark_target(i) else { continue };
+        let marked = any_marked && is_marked(&path);
         if !marked && !is_hot {
             continue;
         }
@@ -765,10 +786,13 @@ pub(crate) struct TestGuard {
 impl Drop for TestGuard {
     fn drop(&mut self) {
         ENABLED.store(self.prev_enabled, Relaxed);
+        let any = !self.prev_items.is_empty();
         if let Ok(mut g) = store().write() {
             g.items = std::mem::take(&mut self.prev_items);
             g.loaded = self.prev_loaded;
         }
+        HAS_ITEMS.store(any, Relaxed);
+        LOADED.store(self.prev_loaded, Relaxed);
     }
 }
 
@@ -784,6 +808,8 @@ pub(crate) fn test_scope(enabled: bool, marked_paths: &[&str]) -> TestGuard {
         for &p in marked_paths {
             g.items.insert(norm_key(Path::new(p)), p.to_string());
         }
+        HAS_ITEMS.store(!g.items.is_empty(), Relaxed);
+        LOADED.store(true, Relaxed);
         old
     };
     TestGuard {

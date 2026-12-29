@@ -389,6 +389,19 @@ pub(crate) fn on_marks_toggled(main: HWND) {
     }
 }
 
+/// Updates filter row metadata when a folder loads:
+/// - When no filter is active: records the count only (zero `Vec<Row>` / `String` cloning during normal browsing).
+/// - When a filter IS active: refreshes the cached unfiltered snapshot so live changes re-filter accurately.
+pub(crate) fn note_rows(dir: &Path, rows: &[Row]) {
+    if is_active() {
+        set_full_rows(dir, rows);
+    } else {
+        let total = rows.iter().filter(|r| !r.hdr).count();
+        FULL_ROWS.with_borrow_mut(|slot| *slot = None);
+        COUNTS.set((total, total));
+    }
+}
+
 /// Stores the complete unfiltered flat rows of `dir` for 0ms in-memory filtering.
 pub(crate) fn set_full_rows(dir: &Path, rows: &[Row]) {
     let flat: Vec<Row> = rows.iter().filter(|r| !r.hdr).cloned().collect();
@@ -424,6 +437,7 @@ pub(crate) fn apply_in_place(dir: &Path, rows: &mut Vec<Row>) {
 }
 
 /// Re-applies the current filter to the cached `FULL_ROWS` in 0ms (no disk reads).
+/// Lazily snapshots `ST.rows` on first activation so normal unfiltered browsing pays zero clone cost.
 pub(crate) fn reapply(main: HWND) {
     if desk() || main.is_null() {
         return;
@@ -432,6 +446,25 @@ pub(crate) fn reapply(main: HWND) {
     if !can_filter_dir(&dir) {
         return;
     }
+    let has_cached = FULL_ROWS.with_borrow(|slot| slot.as_ref().is_some_and(|(d, _)| d == &dir));
+    if !has_cached {
+        let snap: Option<Vec<Row>> = ST.with(|c| {
+            let st = c.try_borrow().ok()?;
+            if st.dir != dir {
+                return None;
+            }
+            Some(
+                st.rows
+                    .iter()
+                    .chain(st.hidden.iter().flatten())
+                    .filter(|r| !r.hdr)
+                    .cloned()
+                    .collect(),
+            )
+        });
+        let Some(snap) = snap else { return };
+        set_full_rows(&dir, &snap);
+    }
     let Some(mut rows) = FULL_ROWS.with_borrow(|slot| {
         slot.as_ref().filter(|(d, _)| d == &dir).map(|(_, v)| v.clone())
     }) else {
@@ -439,8 +472,12 @@ pub(crate) fn reapply(main: HWND) {
     };
     let total = rows.len();
     let spec = SPEC.with_borrow(Clone::clone);
-    if spec.is_active() {
+    let active = spec.is_active();
+    if active {
         rows.retain(|r| spec.matches_row(&dir, r));
+    } else {
+        // Filter was cleared: drop the duplicate snapshot so memory is released right away.
+        FULL_ROWS.with_borrow_mut(|slot| *slot = None);
     }
     COUNTS.set((rows.len(), total));
     listing::sort_rows_in(

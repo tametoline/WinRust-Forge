@@ -174,7 +174,7 @@ fn load_rows_inner(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, m
             filter::on_dir_changed(h, &dir);
         }
         if filter::can_filter_dir(&dir) {
-            filter::set_full_rows(&dir, &rows);
+            filter::note_rows(&dir, &rows);
             if filter::is_active() {
                 filter::apply_in_place(&dir, &mut rows);
             }

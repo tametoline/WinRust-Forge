@@ -388,7 +388,7 @@ fn sync_browser_to_active_col(record_history: bool) {
     if changed_dir {
         filter::on_dir_changed(main, &dir);
         if filter::can_filter_dir(&dir) {
-            filter::set_full_rows(&dir, &rows);
+            filter::note_rows(&dir, &rows);
         }
         unsafe { filter::sync_visibility(main); }
         folders::visited(&dir);

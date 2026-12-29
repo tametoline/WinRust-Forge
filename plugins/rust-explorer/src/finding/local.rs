@@ -181,9 +181,13 @@ pub(super) fn walk_local_search(
                 };
                 // the full path is built for hits only: most entries of a walk match nothing
                 let make_row = || {
+                    let full = d.join(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(raw_name));
+                    if is_dir && (data.dwFileAttributes & 0x400) != 0 {
+                        junction::probe_reparse_dir(&full);
+                    }
                     let size = if is_dir { SIZE_UNKNOWN } else { (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow) };
                     let time = (u64::from(data.ftLastWriteTime.dwHighDateTime) << 32) | u64::from(data.ftLastWriteTime.dwLowDateTime);
-                    Row { display_date: None, name: crate::exact::show_name(d.join(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(raw_name)).as_os_str()), dir: is_dir, size, time, icon: -1, thumb: -2, hdr: false, grp: -1 }
+                    Row { display_date: None, name: crate::exact::show_name(full.as_os_str()), dir: is_dir, size, time, icon: -1, thumb: -2, hdr: false, grp: -1 }
                 };
                 if matched {
                     batch.push(make_row());

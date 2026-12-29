@@ -365,9 +365,9 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                     let fg = if cut && !is_sel { mix(text_col, bg, 0.45) } else { text_col };
                     ui::text(mem, &label, text_rect, fg, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-                    // Top-right blue diamond quick-marker (strictly smaller than circular color label dot)
+                    // Top-left blue diamond quick-marker (strictly smaller than circular color label dot)
                     if marks::on() && !r.hdr && !is_special_row(&r.name) {
-                        let marked = marks::is_marked(&full_path);
+                        let marked = marks::has_any() && marks::is_marked(&full_path);
                         let over_mark = st.hover_mark == Some((ci, ri));
                         if marked || is_hover || over_mark {
                             let geom = marks::column_mark_geometry(row_rect);

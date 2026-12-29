@@ -85,7 +85,7 @@
 > *Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)*（承認後に適用）
 
 ### 方法 A: インストーラー版（おすすめ）
-1. Releases から `WinRust-Forge-Setup-v1.3.0.exe` をダウンロードして実行します（管理者権限）。
+1. Releases から `WinRust-Forge-Setup-v1.3.1.exe` をダウンロードして実行します（管理者権限）。
 2. 「ファイル マネージャー」「フォト ビューアー」「メディア プレーヤー」の 3 つが選択された状態で **インストール**（または **更新…**）をクリックします（不要なアプリはクリックして外せます）。
    - **既定のファイラーとして使う場合**: 「ファイル マネージャー」カード下部の **既定のファイラー: オフ ▾**（またはカード右上の歯車アイコン `⚙`）からスイッチをオンにします。インストール済みなら即座に反映され、オフやアンインストールで Windows 純正に復元されます（タスクバーは純正のまま維持されます。なお `Win+E` のみ Windows 側の仕様で純正エクスプローラーが開きます）。
    - インストール先:
@@ -95,7 +95,7 @@
    - アンインストールは Windows「設定 → アプリ → インストールされているアプリ」の **WinRust-Forge** またはインストーラーの「インストール済みを削除」から行えます。
 
 ### 方法 B: ポータブル版
-1. Releases から `WinRust-Forge-Portable-v1.3.0.zip` を展開します。
+1. Releases から `WinRust-Forge-Portable-v1.3.1.zip` を展開します。
 2. 同じフォルダ内に `rust-explorer.exe`・`photoview.exe`・`player.exe` が入っているため、そのまま起動して利用できます（`rust-explorer.exe` は同フォルダの `photoview.exe` と自動連携します）。
 
 ## ソースからのビルド

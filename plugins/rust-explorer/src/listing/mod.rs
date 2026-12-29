@@ -95,7 +95,7 @@ pub(crate) fn sort_rows_in(rows: &mut [Row], dir: Option<&Path>, col: usize, asc
     }
     if !mixed {
         // 3-tier order: real folders (0) -> folder shortcuts (1) -> regular files/images (2).
-        rows.sort_by_key(|r| {
+        rows.sort_by_cached_key(|r| {
             if r.dir {
                 0u8
             } else if actions::is_folder_shortcut_row(dir, &r.name, r.time) {

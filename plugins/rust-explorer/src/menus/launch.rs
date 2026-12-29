@@ -144,7 +144,7 @@ pub(crate) fn path_text(paths: &[PathBuf]) -> String {
 
 pub(crate) fn open_label() -> &'static str { t!("Открыть", "Open", ar: "فتح", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기", uk: "Відкрити", pl: "Otwórz") }
 
-pub(crate) fn copy_path_label() -> &'static str { t!("Копировать как путь", "Copy as path", ar: "نسخ كمسار", pt: "Copiar como caminho", zh: "复制文件地址", es: "Copiar como ruta", de: "Als Pfad kopieren", fr: "Copier en tant que chemin d’accès", tw: "複製為路徑", uk: "Копіювати як шлях", pl: "Kopiuj jako ścieżkę") }
+pub(crate) fn copy_path_label() -> &'static str { t!("Копировать как путь", "Copy as path", ar: "نسخ كمسار", ja: "パスのコピー", pt: "Copiar como caminho", zh: "复制文件地址", es: "Copiar como ruta", de: "Als Pfad kopieren", fr: "Copier en tant que chemin d’accès", tw: "複製為路徑", ko: "경로로 복사", uk: "Копіювати як шлях", pl: "Kopiuj jako ścieżkę") }
 
 pub(crate) fn properties_label() -> &'static str { t!("Свойства", "Properties", ar: "خصائص", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容", uk: "Властивості", pl: "Właściwości") }
 

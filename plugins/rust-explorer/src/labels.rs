@@ -92,6 +92,9 @@ fn of(folder: &Path) -> Option<usize> {
     })
 }
 
+/// Fast check: `true` if any folder has a color label.
+pub(crate) fn has_any() -> bool { LABELS.with_borrow(|v| !v.is_empty()) }
+
 /// The colour to paint for a folder.
 pub(crate) fn color(folder: &Path) -> Option<u32> { of(folder).map(|i| COLORS[i].1) }
 
