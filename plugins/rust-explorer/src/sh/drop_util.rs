@@ -35,9 +35,109 @@ pub(super) fn hdrop_paths(o: &IDataObject) -> Result<Vec<PathBuf>> {
     }
 }
 
-/// A drag with the right button: the folder's own drop target shows Explorer's menu (copy, move or link here, and what other
-/// programs add, such as "Extract here") and does what is chosen there. Calls `DragLeave` if `Drop` fails.
+/// A drag with the right button: when dragging local folder(s) onto an NTFS folder, shows WinRust's own
+/// Fluent drop menu with Copy / Move / Create shortcuts / Create junction link here (plus "Show more options"
+/// for shell drop extensions); otherwise opens Windows' native drop menu directly.
 pub(super) fn ask(main: isize, o: &IDataObject, paths: &[PathBuf], pt: &POINTL, allowed: DROPEFFECT, to: &Path) -> Result<DROPEFFECT> {
+    let live_paths = if paths.is_empty() {
+        hdrop_paths(o).unwrap_or_default()
+    } else {
+        paths.to_vec()
+    };
+    if crate::junction::can_create_junctions(&live_paths, to) {
+        return ask_folder_drop_menu(main, o, &live_paths, pt, allowed, to);
+    }
+    ask_shell(main, o, &live_paths, pt, allowed, to)
+}
+
+fn ask_folder_drop_menu(main: isize, o: &IDataObject, paths: &[PathBuf], pt: &POINTL, allowed: DROPEFFECT, to: &Path) -> Result<DROPEFFECT> {
+    use windows_sys::Win32::{
+        Foundation::{HWND as SysHwnd, POINT as SysPoint},
+        UI::WindowsAndMessaging::{CreatePopupMenu, SetForegroundWindow as SysSetFg},
+    };
+    let h_sys = main as SysHwnd;
+    let copy_lbl = t!("Копировать сюда", "Copy here", ar: "نسخ هنا", ja: "ここにコピー", pt: "Copiar aqui", zh: "复制到此处", cs: "Kopírovat sem", es: "Copiar aquí", de: "Hierher kopieren", fr: "Copier ici", tr: "Buraya kopyala", tw: "複製至此處", ko: "여기에 복사", uk: "Копіювати сюди", pl: "Kopiuj tutaj");
+    let move_lbl = t!("Переместить сюда", "Move here", ar: "نقل هنا", ja: "ここに移動", pt: "Mover para cá", zh: "移动到此处", cs: "Přesunout sem", es: "Mover aquí", de: "Hierher verschieben", fr: "Déplacer ici", tr: "Buraya taşı", tw: "移動至此處", ko: "여기에 이동", uk: "Перемістити сюди", pl: "Przenieś tutaj");
+    let link_lbl = t!("Создать ярлыки здесь", "Create shortcuts here", ar: "إنشاء اختصارات هنا", ja: "ここにショートカットを作成", pt: "Criar atalhos aqui", zh: "在此处创建快捷方式", cs: "Vytvořit zástupce zde", es: "Crear accesos directos aquí", de: "Verknüpfungen hier erstellen", fr: "Créer les raccourcis ici", tr: "Buraya kısayol oluştur", tw: "在此處建立捷徑", ko: "여기에 바로 가기 만들기", uk: "Створити ярлики тут", pl: "Utwórz skróty tutaj");
+    let more_lbl = t!("Дополнительные параметры…", "Show more options…", ar: "إظهار المزيد من الخيارات…", ja: "その他のオプション…", pt: "Mostrar mais opções…", zh: "显示更多选项…", cs: "Zobrazit další možnosti…", es: "Mostrar más opciones…", de: "Weitere Optionen anzeigen…", fr: "Afficher plus d’options…", tr: "Diğer seçenekleri göster…", tw: "顯示其他選項…", ko: "추가 옵션 표시…", uk: "Додаткові параметри…", pl: "Pokaż więcej opcji…");
+    let cancel_lbl = t!("Отмена", "Cancel", ar: "إلغاء الأمر", ja: "キャンセル", pt: "Cancelar", zh: "取消", cs: "Zrušit", es: "Cancelar", de: "Abbrechen", fr: "Annuler", tr: "İptal", tw: "取消", ko: "취소", uk: "Скасувати", pl: "Anuluj");
+
+    let choice = unsafe {
+        let m = CreatePopupMenu();
+        if m.is_null() {
+            return ask_shell(main, o, paths, pt, allowed, to);
+        }
+        if allowed.0 & DROPEFFECT_COPY.0 != 0 {
+            crate::menu::item(m, 1, "\u{E8C8}", copy_lbl, false);
+        }
+        if allowed.0 & DROPEFFECT_MOVE.0 != 0 {
+            crate::menu::item(m, 2, "\u{E8C6}", move_lbl, false);
+        }
+        crate::menu::item(m, 3, "\u{E71B}", link_lbl, false);
+        crate::menu::item(m, 4, "\u{E71B}", crate::junction::drop_junction_label(), false);
+        crate::menu::sep(m);
+        crate::menu::item(m, 5, "\u{E712}", more_lbl, false);
+        crate::menu::item(m, 6, "\u{E711}", cancel_lbl, false);
+        SysSetFg(h_sys);
+        crate::menu::track_at(h_sys, m, Some(SysPoint { x: pt.x, y: pt.y }))
+    };
+
+    match choice {
+        1 => {
+            let todo = super::drop::to_do(paths.to_vec(), to, true);
+            if todo.is_empty() {
+                return Ok(DROPEFFECT_NONE);
+            }
+            Ok(super::drop_async::dispatch_drop(
+                main,
+                Some(o),
+                todo,
+                to.to_path_buf(),
+                false,
+                DROPEFFECT_COPY,
+                crate::actions::AfterTransfer::Refresh,
+            ))
+        }
+        2 => {
+            let todo = super::drop::to_do(paths.to_vec(), to, false);
+            if todo.is_empty() {
+                return Ok(DROPEFFECT_NONE);
+            }
+            Ok(super::drop_async::dispatch_drop(
+                main,
+                Some(o),
+                todo,
+                to.to_path_buf(),
+                true,
+                DROPEFFECT_MOVE,
+                crate::actions::AfterTransfer::Refresh,
+            ))
+        }
+        3 => {
+            let made = crate::actions::make_shortcuts(h_sys, paths, to);
+            if !made.is_empty() {
+                unsafe { let _ = PostMessageW(Some(HWND(main as *mut c_void)), crate::WM_APP, WPARAM(0), LPARAM(0)); }
+                Ok(DROPEFFECT_LINK)
+            } else {
+                Ok(DROPEFFECT_NONE)
+            }
+        }
+        4 => {
+            let made = crate::actions::make_junctions(h_sys, paths, to);
+            if !made.is_empty() {
+                unsafe { let _ = PostMessageW(Some(HWND(main as *mut c_void)), crate::WM_APP, WPARAM(0), LPARAM(0)); }
+                Ok(DROPEFFECT_LINK)
+            } else {
+                Ok(DROPEFFECT_NONE)
+            }
+        }
+        5 => ask_shell(main, o, paths, pt, allowed, to),
+        _ => Ok(DROPEFFECT_NONE),
+    }
+}
+
+/// Delegates right-button drop to the folder's own Shell `IDropTarget` menu (copy, move, link, and shell extensions).
+fn ask_shell(main: isize, o: &IDataObject, paths: &[PathBuf], pt: &POINTL, allowed: DROPEFFECT, to: &Path) -> Result<DROPEFFECT> {
     let h = HWND(main as *mut c_void);
     let mut eff = allowed;
     unsafe {

@@ -1,6 +1,6 @@
 //! rust-explorer: formatting, reading, diffing, and refreshing folder rows.
 
-use super::{auto_sizes_marker, group_by, pictures, sort_and_regroup, sort_rows};
+use super::{auto_sizes_marker, group_by, pictures, sort_and_regroup, sort_rows_in};
 use crate::*;
 
 /// A Shift-click moves the focus but leaves the start of the range on the last plain click.
@@ -152,24 +152,24 @@ fn read_sorted(dir: &PathBuf, (col, asc): (usize, bool), complete: bool) -> Resu
     if is_home(dir) { return Ok(home::rows()); }
     if is_network(dir) {
         let mut rows: Vec<Row> = computers().ok_or(None)?.into_iter().map(|name| Row { display_date: None, name, dir: true, size: SIZE_UNKNOWN, time: 0, icon: -1, thumb: -2, hdr: false, grp: -1 }).collect();
-        sort_rows(&mut rows, col, asc, None);
+        sort_rows_in(&mut rows, Some(dir), col, asc, None);
         return Ok(rows);
     }
     if let Some(server) = unc_server(dir) { // bare \\server: its shares, like Explorer's network computer
         let mut rows: Vec<Row> = shares_of_cached(&server).ok_or(None)?.into_iter().map(|name| Row { display_date: None, name, dir: true, size: SIZE_UNKNOWN, time: 0, icon: -1, thumb: -2, hdr: false, grp: -1 }).collect();
-        sort_rows(&mut rows, col, asc, None);
+        sort_rows_in(&mut rows, Some(dir), col, asc, None);
         return Ok(rows);
     }
     let by = group_by(dir);
     if sh::is_portable(dir) {
         let mut rows: Vec<Row> = sh::portable_rows(dir).ok_or(None)?.into_iter().map(|(name, folder, size)| Row { display_date: None, name, dir: folder, size: size.unwrap_or(SIZE_UNKNOWN), time: 0, icon: -1, thumb: -2, hdr: false, grp: -1 }).collect();
-        sort_rows(&mut rows, col, asc, None);
+        sort_rows_in(&mut rows, Some(dir), col, asc, None);
         return Ok(rows);
     }
     if !desk() && !complete {
         if let Some((arc, inner)) = zipx::split_zip(dir) { // inside a .zip: its entries are the rows
             let mut rows: Vec<Row> = zipx::list_dir(&arc, &inner).map_err(|_| None)?.into_iter().map(|i| Row { display_date: None, name: i.name, dir: i.dir, size: if i.dir { SIZE_UNKNOWN } else { i.size }, time: zipx::dos_to_filetime(i.time), icon: -1, thumb: -2, hdr: false, grp: -1 }).collect();
-            sort_rows(&mut rows, col, asc, by);
+            sort_rows_in(&mut rows, Some(dir), col, asc, by);
             return Ok(rows);
         }
     }
@@ -206,7 +206,7 @@ fn read_sorted(dir: &PathBuf, (col, asc): (usize, bool), complete: bool) -> Resu
     if desk() { let fenced = fences::fenced_names(); rows.retain(|r| !fenced.contains(&r.name) && !Path::new(&r.name).file_name().is_some_and(|n| fenced.contains(&*n.to_string_lossy()))); } // a fence hides the names it holds (public-desktop rows carry their full path)
     if !desk() { folder_dates::apply(dir, &mut rows); }
     if !desk() { fill_known_sizes(dir, &mut rows); } // sizes found earlier this session: a tab opened again shows them at once
-    sort_rows(&mut rows, col, asc, by);
+    sort_rows_in(&mut rows, Some(dir), col, asc, by);
     if desk() { rows.splice(0..0, special_desktop_rows()); } // the pinned system rows (desk_sys.rs), whatever the sort
     Ok(rows)
 }
@@ -228,6 +228,13 @@ pub(super) fn rows_differ(shown: &[&Row], fresh: &[Row]) -> bool {
 }
 
 pub(super) fn rows_changed_from(dir: &PathBuf, fresh: &[Row]) -> bool {
+    if !desk() && !dual::is_temp_swapped() && filter::is_active() {
+        if let Some(changed) = filter::with_full_rows(dir, |full| {
+            full.len() != fresh.len() || full.iter().zip(fresh).any(|(a, b)| !row_eq(a, b))
+        }) {
+            return changed;
+        }
+    }
     ST.with_borrow(|st| {
         if st.dir != *dir { return true; }
         let mut i = 0;

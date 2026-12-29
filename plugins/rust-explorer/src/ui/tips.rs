@@ -21,6 +21,7 @@ pub(crate) fn tip_text(k: i32) -> &'static str {
         NEW => new_label(),
         SORT => sort_label(),
         SEARCH => t!("Поиск", "Search", ar: "البحث", ja: "検索", pt: "Pesquisar", zh: "搜索", es: "Buscar", de: "Suchen", fr: "Rechercher", tr: "Ara", tw: "搜尋", uk: "Пошук", pl: "Szukaj", cs: "Hledat", ko: "검색"),
+        HISTORY => t!("История операций", "Operation history", ar: "سجل العمليات", ja: "操作履歴", pt: "Histórico de operações", zh: "操作历史", es: "Historial de operaciones", de: "Operationsverlauf", fr: "Historique des opérations", tr: "İşlem geçmişi", tw: "操作歷程", uk: "Історія операцій", pl: "Historia operacji", cs: "Historie operací", ko: "작업 기록"),
         VIEW => viewmode::title(),
         MORE => t!("Меню папки", "Folder menu", ja: "フォルダー メニュー", pt: "Menu da pasta", zh: "文件夹菜单", es: "Menú de carpeta", de: "Ordner-Menü", fr: "Menu du dossier", tr: "Klasör menüsü", tw: "資料夾功能表", uk: "Меню теки", ar: "قائمة المجلد", pl: "Menu folderu", cs: "Nabídka složky", ko: "폴더 메뉴"),
         SCOPE => t!("Область поиска (нажмите для смены)", "Search scope (click to switch)", ja: "検索範囲（クリックして切替）", pt: "Escopo da pesquisa (clique para alternar)", zh: "搜索范围（点击切换）", es: "Ámbito de búsqueda (clic para cambiar)", de: "Suchbereich (Klick zum Wechseln)", fr: "Portée de recherche (cliquer pour changer)", tr: "Arama kapsamı (değiştirmek için tıklayın)", tw: "搜尋範圍（按一下即可切換）", ko: "검색 범위 (클릭하여 전환)", uk: "Область пошуку (натисніть для зміни)", ar: "نطاق البحث (انقر للتبديل)", pl: "Zakres wyszukiwania (kliknij, aby zmienić)", cs: "Rozsah hledání (kliknutím přepnete)"),
@@ -61,7 +62,7 @@ pub(crate) fn key_rect(l: &Layout, k: i32) -> Option<RECT> {
     match k {
         BACK => Some(l.back), FWD => Some(l.fwd), UP => Some(l.up), RELOAD => Some(l.reload), NEW => Some(l.new),
         SORT => (l.sort.right > l.sort.left).then_some(l.sort),
-        SEARCH => Some(l.search), VIEW => Some(l.view), SIDE => Some(l.side), MORE => Some(l.more),
+        SEARCH => Some(l.search), HISTORY => (l.history.right > l.history.left).then_some(l.history), VIEW => Some(l.view), SIDE => Some(l.side), MORE => Some(l.more),
         TABS_PREV => (l.tabs_prev.right > l.tabs_prev.left).then_some(l.tabs_prev),
         TABS_NEXT => (l.tabs_next.right > l.tabs_next.left).then_some(l.tabs_next),
         PLUS => (l.plus.right > l.plus.left).then_some(l.plus),

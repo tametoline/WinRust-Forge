@@ -67,6 +67,7 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
         ui::set_dpi(GetDpiForWindow(h));
         let inst = GetModuleHandleW(ptr::null());
         labels::reload(); // before the pane and the tabs are painted
+        marks::reload();
         // desktop mode has no tab bar / address bar: the null handles are harmless to every SendMessage below
         let (mut tab, mut edit) = (0 as HWND, 0 as HWND);
         if !desk() {
@@ -140,7 +141,7 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
             preview::attach(glist);
         }
         ST.with_borrow_mut(|st| { st.list = list; st.main_list = list; st.glist = glist; st.ghiml = ghiml; st.tab = tab; st.edit = edit; st.tabs = vec![Tab::new(PathBuf::new())]; });
-        if !desk() { details::init(h); }
+        if !desk() { details::init(h); filter::init(h); history::init(h); }
         if !desk() { ui::place_edit(tab); }
         clipcue::listen(h); // cut / copied files wait with a cue (#681)
         let _ = sh::register_drop(list as _, h as isize);
@@ -234,6 +235,7 @@ pub(super) unsafe fn on_ui(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
             32 => { let (from, target, side) = dual::decode_split(lp); dual::split_tabs(h, from, target, side); } // tab dragged onto another tab: fuse into dual pane
             33 => dual::unsplit_to(h, Some(lp as usize)), // double-click on joined split tab: unsplit back into two tabs
             34 => tab_context_menu(h, lp as usize), // right-click on a tab: pin/unpin, unsplit dual pane, duplicate, close
+            35 => history::toggle(h), // toolbar history timeline button (between Search and View)
             21 => { if let Some(p) = ui::crumb_path(lp as usize) { go(h, p); } } // a part of the path in the address pill
             _ => {}
         }

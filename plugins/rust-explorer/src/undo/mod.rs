@@ -8,7 +8,7 @@ use std::cell::Cell;
 const MAX: usize = 64;
 
 #[derive(Clone)]
-pub(super) enum UndoAction {
+pub(crate) enum UndoAction {
     Rename { from: PathBuf, to: PathBuf }, // undo: to -> from; redo: from -> to
     Renames(Vec<(PathBuf, PathBuf)>), // (original, now): several renamed at once
     Recycle(Vec<recycle::Item>), // undo: put the $R files back; redo: delete the originals again
@@ -124,6 +124,7 @@ fn drain_pending() {
 }
 
 pub(super) fn record(action: UndoAction) {
+    crate::history::record_undo_action(&action);
     if OPERATING.get() {
         PENDING.with_borrow_mut(|p| p.push(HistoryEvent::Action(action)));
     } else {

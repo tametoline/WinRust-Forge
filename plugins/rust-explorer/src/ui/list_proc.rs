@@ -126,6 +126,7 @@ unsafe fn list_sub_inner(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _d
         if m == LVM_SETITEMCOUNT {
             smooth_scroll::cancel(h);
             reset_hover();
+            crate::marks::clear_hover();
             reset_empty_click();
             invalidate_heading_cache();
             cancel_right_drag(h, true);
@@ -251,6 +252,7 @@ unsafe fn list_sub_inner(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _d
         return BRUSH.get();
     }
     if matches!(m, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && checks::press(h, POINT { x: lp as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 }) { return 0; }
+    if !desk() && matches!(m, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && crate::marks::press(h, POINT { x: lp as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 }) { return 0; }
     if m == WM_LBUTTONDOWN || m == WM_LBUTTONDBLCLK || m == WM_LBUTTONUP {
         // grouped icon view: a date heading (chevron, name or the rest of its band) folds its group on one click
         let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
@@ -298,9 +300,12 @@ unsafe fn list_sub_inner(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _d
             if !point_on_row(h, cr, pt) { i = -1; } // the space around the cards is margin, not a row
         }
         let old = ROWHOT.replace(i);
+        let mark_changed = crate::marks::update_hover(h, i, pt);
         let mut moved = old != i;
         if moved {
             redraw_row(h, old);
+            redraw_row(h, i);
+        } else if mark_changed {
             redraw_row(h, i);
         }
         // date heading under the pointer in the grouped icon view (same soft highlight as the details headings)
@@ -316,9 +321,13 @@ unsafe fn list_sub_inner(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _d
             TrackMouseEvent(&mut tme);
         }
     } else if m == WM_MOUSELEAVE {
+        crate::marks::clear_hover();
         redraw_row(h, ROWHOT.replace(-1));
         let old_hb = HDRHOT.replace(-1);
         if old_hb != -1 { invalidate_heading(h, old_hb); }
+    } else if m == WM_SETCURSOR && !desk() && crate::marks::is_hovering_mark_on(h) {
+        SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND));
+        return 1;
     } else if m == WM_SETFOCUS || m == WM_KILLFOCUS {
         InvalidateRect(h, ptr::null(), 0); // the selection is accent-coloured only while the list has the focus
     }

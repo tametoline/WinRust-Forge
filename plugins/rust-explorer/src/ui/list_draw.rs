@@ -210,6 +210,8 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                         } else {
                             t!("Ничего не найдено", "Nothing found", ar: "لم يتم العثور على شيء", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何項目", ko: "검색 결과가 없습니다", uk: "Нічого не знайдено", pl: "Nic nie znaleziono")
                         }
+                    } else if crate::filter::is_active() {
+                        t!("Нет элементов, соответствующих фильтру", "No items match the filter", ar: "لا توجد عناصر تطابق التصفية", ja: "フィルターに一致する項目はありません", pt: "Nenhum item corresponde ao filtro", zh: "没有符合筛选条件的项目", es: "No hay elementos que coincidan con el filtro", de: "Keine Elemente entsprechen dem Filter", fr: "Aucun élément ne correspond au filtre", tr: "Filtreyle eşleşen öğe yok", tw: "沒有符合篩選條件的項目", ko: "필터와 일치하는 항목이 없습니다", uk: "Немає елементів, що відповідають фільтру", pl: "Brak elementów pasujących do filtra")
                     } else if ST.with(|c| c.try_borrow().is_ok_and(|s| crate::is_network(&s.dir))) {
                         t!("Компьютеры не найдены. Возможно, сетевое обнаружение выключено", "No computers found. Network discovery may be turned off", ar: "لم يتم العثور على أجهزة كمبيوتر. قد يكون اكتشاف الشبكة متوقفًا", ja: "コンピューターが見つかりません。ネットワーク探索が無効になっている可能性があります", pt: "Nenhum computador encontrado. A descoberta de rede pode estar desativada", zh: "未找到计算机。网络发现可能已关闭", cs: "Nebyly nalezeny žádné počítače. Zjišťování sítě může být vypnuté", es: "No se encontraron equipos. Es posible que la detección de redes esté desactivada", de: "Keine Computer gefunden. Die Netzwerkerkennung ist möglicherweise ausgeschaltet", fr: "Aucun ordinateur trouvé. La découverte de réseau est peut-être désactivée", tr: "Bilgisayar bulunamadı. Ağ bulma kapalı olabilir", tw: "找不到電腦。網路探索可能已關閉", ko: "컴퓨터를 찾을 수 없습니다. 네트워크 검색이 꺼져 있을 수 있습니다", uk: "Комп'ютери не знайдено. Можливо, мережеве виявлення вимкнено", pl: "Nie znaleziono komputerów. Odnajdowanie sieci może być wyłączone")
                     } else {
@@ -242,10 +244,13 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 } else {
                     None
                 };
+                let item_marked = !drives && !r.hdr && !crate::is_special_row(&r.name)
+                    && full_path.as_deref().is_some_and(crate::marks::is_marked);
+                let can_mark = !drives && !r.hdr && !crate::is_special_row(&r.name);
                 let clip = if !clipcue::any() { clipcue::NONE } else { full_path.as_deref().map_or(clipcue::NONE, clipcue::state) };
-                Some((r.name.clone(), r.dir, r.shown_time(), r.size, r.icon, r.hdr, is_fav, fetch, label_color, clip))
+                Some((r.name.clone(), r.dir, r.shown_time(), r.size, r.icon, r.hdr, is_fav, fetch, label_color, item_marked, can_mark, clip))
             });
-            let Some((name, is_dir, time, size, mut icon, hdr, is_fav, fetch, label_color, clip)) = row else { return CDRF_DODEFAULT as isize };
+            let Some((name, is_dir, time, size, mut icon, hdr, is_fav, fetch, label_color, item_marked, can_mark, clip)) = row else { return CDRF_DODEFAULT as isize };
             if let Some((dir, fname, fdir)) = fetch {
                 icon = icon_soon(GetParent(list), &dir, i, &fname, fdir);
             }
@@ -275,7 +280,14 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 fill(dc, rc(pill.left + 1, pill.top + 1, pill.right - 1, pill.bottom - 1), card, sc(10) - 2);
             } else if bg != base { fill(dc, pill, bg, sc(10)); }
             if sel { fill(dc, rc(pill.left, pill.top + sc(8), pill.left + sc(3), pill.bottom - sc(8)), if focus { pal().accent } else { pal().dim }, sc(3)); }
-            if let Some(col) = label_color { spot(dc, overlays::row_label_cx(r.left), (pill.top + pill.bottom) / 2, col); }
+            if let Some(col) = label_color {
+                let dot_y = if !desk() && can_mark && crate::marks::on() && (item_marked || hot) && (pill.bottom - pill.top) < sc(28) {
+                    (pill.top + pill.bottom) / 2 + sc(2)
+                } else {
+                    (pill.top + pill.bottom) / 2
+                };
+                spot(dc, overlays::row_label_cx(r.left), dot_y, col);
+            }
             if checks::on() && !drives && (sel || hot) { checks::draw(dc, checks::row_box(r.left, pill), sel); }
             // columns from the header widths cached in CDDS_PREPAINT (left of the row = minus the horizontal scroll)
             let (_, cw, himl, iw, ih) = get_metrics();
@@ -315,6 +327,11 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                     Some(size_text(size))
                 } else if is_dir { smart::preview(&name) } else { None };
                 if let Some(value) = value { text(dc, &value, size_cell(pill, cw[3]), dim, DT_RIGHT); }
+            }
+            if !desk() && can_mark && crate::marks::on() && (item_marked || hot) {
+                let geom = crate::marks::details_mark_geometry(pill);
+                let over_mark = hot && crate::marks::is_hot_mark(list, i);
+                crate::marks::draw_diamond(dc, geom.cx, geom.cy, geom.radius, item_marked, over_mark, card);
             }
             SelectObject(dc, of);
             CDRF_SKIPDEFAULT as isize

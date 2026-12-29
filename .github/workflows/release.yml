@@ -1,0 +1,159 @@
+name: release-forge
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.3.0; leave empty to only build artifacts)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned:
+    name: Build Unsigned Plugins & Installer (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    outputs:
+      plugins-artifact-id: ${{ steps.upload-plugins.outputs.artifact-id }}
+      installer-artifact-id: ${{ steps.upload-installer.outputs.artifact-id }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if (-not $tag -and "${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          }
+          if (-not $tag) {
+            $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            $tag = "v$ver"
+          }
+          Write-Output "version=$tag" >> $env:GITHUB_OUTPUT
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build plugins (Explorer, PhotoView, Player)
+        run: powershell -ExecutionPolicy Bypass -File scripts\build-plugins.ps1
+
+      - name: Build WinRust-Forge Installer
+        run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
+
+      - name: Run Clippy and unit tests
+        run: powershell -ExecutionPolicy Bypass -File scripts\check.ps1
+
+      - name: Stage unsigned plugins zip (for SignPath)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/plugins | Out-Null
+          Copy-Item payload/rust-explorer.exe, payload/photoview.exe, payload/player.exe dist/plugins/
+          Compress-Archive -Path dist/plugins/* -DestinationPath dist/unsigned-plugins.zip -Force
+
+      - name: Upload unsigned plugins artifact
+        id: upload-plugins
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-plugins-${{ steps.meta.outputs.version }}
+          path: dist/unsigned-plugins.zip
+          if-no-files-found: error
+
+      - name: Stage unsigned installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/installer | Out-Null
+          Copy-Item target/release/plugin-launcher.exe "dist/installer/WinRust-Forge-Setup-${{ steps.meta.outputs.version }}.exe"
+
+      - name: Upload unsigned installer artifact
+        id: upload-installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installer-${{ steps.meta.outputs.version }}
+          path: dist/installer/WinRust-Forge-Setup-${{ steps.meta.outputs.version }}.exe
+          if-no-files-found: error
+
+  # Runs automatically once SignPath Foundation approves the project and
+  # SIGNPATH_API_TOKEN + SIGNPATH_ORGANIZATION_ID are configured in repository Secrets.
+  sign-and-release:
+    name: Sign with SignPath Foundation & Publish Release
+    needs: build-unsigned
+    if: ${{ (github.ref_type == 'tag' || inputs.tag != '') && vars.SIGNPATH_ENABLED == 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Sign plugins (Explorer, PhotoView, Player) via SignPath
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: 'winrust-forge'
+          signing-policy-slug: 'release-signing'
+          artifact-configuration-slug: 'plugins-zip'
+          github-artifact-id: ${{ needs.build-unsigned.outputs.plugins-artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: './signed-plugins'
+
+      - name: Embed signed plugins into WinRust-Forge Installer
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Path ./signed-plugins -Filter '*.zip' | Select-Object -First 1
+          if (-not $zip) { throw 'Signed plugins zip not found' }
+          New-Item -ItemType Directory -Force payload | Out-Null
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath payload -Force
+          $env:CARGO_ENCODED_RUSTFLAGS = "-C$([char]0x1f)target-feature=+crt-static"
+          cargo build --release --locked -p plugin-launcher
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist/signed-payload-installer | Out-Null
+          Copy-Item target/release/plugin-launcher.exe "dist/signed-payload-installer/WinRust-Forge-Setup-${{ needs.build-unsigned.outputs.version }}.exe"
+
+      - name: Upload installer (with signed embedded plugins) for final SignPath signing
+        id: upload-final-installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-to-sign-${{ needs.build-unsigned.outputs.version }}
+          path: dist/signed-payload-installer/WinRust-Forge-Setup-${{ needs.build-unsigned.outputs.version }}.exe
+          if-no-files-found: error
+
+      - name: Sign final WinRust-Forge Installer via SignPath
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: 'winrust-forge'
+          signing-policy-slug: 'release-signing'
+          artifact-configuration-slug: 'installer-exe'
+          github-artifact-id: ${{ steps.upload-final-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: './signed-installer'
+
+      - name: Package signed portable zip and release assets
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.build-unsigned.outputs.version }}"
+          New-Item -ItemType Directory -Force release-assets | Out-Null
+          $signedExe = Get-ChildItem -Path ./signed-installer -Filter '*.exe' | Select-Object -First 1
+          if (-not $signedExe) { throw 'Signed installer exe not found' }
+          Copy-Item -LiteralPath $signedExe.FullName "release-assets/WinRust-Forge-Setup-$ver.exe"
+          Copy-Item -LiteralPath $signedExe.FullName "release-assets/WinRust.exe"
+          Compress-Archive -Path payload/rust-explorer.exe, payload/photoview.exe, payload/player.exe -DestinationPath "release-assets/WinRust-Forge-Portable-$ver.zip" -Force
+
+      - name: Publish signed assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.build-unsigned.outputs.version }}"
+          gh release create $ver release-assets/* --title "WinRust-Forge $ver" --generate-notes --draft

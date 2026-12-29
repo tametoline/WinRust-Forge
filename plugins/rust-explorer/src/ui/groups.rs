@@ -283,6 +283,7 @@ pub(crate) unsafe fn grouped_icons_draw(lp: LPARAM) -> LRESULT {
                 overlays::draw_link_arrows_for(list, dc, cr, clip, false, &items);
                 if !desk() && type_badges::on() { type_badges::draw_for(list, dc, cr, clip, &items); }
                 if !desk() { overlays::draw_label_dots_for(list, dc, cr, clip, &items); }
+                if !desk() && crate::marks::on() { crate::marks::draw_icon_for_items(list, dc, cr, clip, &items); }
                 checks::draw_for(list, dc, cr, clip, &items);
             }
             RestoreDC(dc, saved);

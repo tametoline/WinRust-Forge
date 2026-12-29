@@ -224,13 +224,16 @@ pub(crate) fn track_column_sort_menu(h: HWND, cur_col: usize, cur_asc: bool, at:
             (3, "\u{E9D9}", t!("По размеру", "Size", ar: "الحجم", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", uk: "За розміром", pl: "Rozmiar")),
         ];
         for (c, glyph, lbl) in cols { menu::item(m, 20 + c, glyph, lbl, cur_col == c); }
+        if marks::on() {
+            menu::item(m, 20 + marks::SORT_COL_MARK, "\u{E7C1}", marks::sort_label(), cur_col == marks::SORT_COL_MARK);
+        }
         menu::sep(m);
         menu::item(m, 30, "\u{E74A}", t!("По возрастанию", "Ascending", ar: "تصاعدي", ja: "昇順", pt: "Crescente", zh: "升序", es: "Ascendente", de: "Aufsteigend", fr: "Croissant", tr: "Artan", tw: "遞增", uk: "За зростанням", pl: "Rosnąco"), cur_asc);
         menu::item(m, 31, "\u{E74B}", t!("По убыванию", "Descending", ar: "تنازلي", ja: "降順", pt: "Decrescente", zh: "降序", es: "Descendente", de: "Absteigend", fr: "Décroissant", tr: "Azalan", tw: "遞減", uk: "За спаданням", pl: "Malejąco"), !cur_asc);
         menu::track_at(h, m, at)
     };
     match id {
-        20..=23 => Some(folders::pick_sort_col(cur_col, cur_asc, id as usize - 20)),
+        20..=24 => Some(folders::pick_sort_col(cur_col, cur_asc, id as usize - 20)),
         30 | 31 => {
             let asc = id == 30;
             folders::set_col_asc(cur_col, asc);
@@ -256,6 +259,9 @@ pub(super) fn sort_menu(h: HWND, at: Option<POINT>) {
             (3, "\u{E9D9}", t!("По размеру", "Size", ar: "الحجم", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", uk: "За розміром", pl: "Rozmiar")),
         ];
         for (c, glyph, lbl) in cols { menu::item(m, 20 + c, glyph, lbl, col == c); }
+        if marks::on() {
+            menu::item(m, 20 + marks::SORT_COL_MARK, "\u{E7C1}", marks::sort_label(), col == marks::SORT_COL_MARK);
+        }
         menu::sep(m);
         menu::item(m, 30, "\u{E74A}", t!("По возрастанию", "Ascending", ar: "تصاعدي", ja: "昇順", pt: "Crescente", zh: "升序", es: "Ascendente", de: "Aufsteigend", fr: "Croissant", tr: "Artan", tw: "遞增", uk: "За зростанням", pl: "Rosnąco"), asc);
         menu::item(m, 31, "\u{E74B}", t!("По убыванию", "Descending", ar: "تنازلي", ja: "降順", pt: "Decrescente", zh: "降序", es: "Descendente", de: "Absteigend", fr: "Décroissant", tr: "Azalan", tw: "遞減", uk: "За спаданням", pl: "Malejąco"), !asc);
@@ -271,7 +277,7 @@ pub(super) fn sort_menu(h: HWND, at: Option<POINT>) {
         menu::track_at(h, m, at)
     };
     match id {
-        20..=23 | 30 | 31 if searching => {
+        20..=24 | 30 | 31 if searching => {
             let (col, asc) = if id < 30 {
                 folders::pick_sort_col(SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed), id as usize - 20)
             } else {
@@ -282,7 +288,7 @@ pub(super) fn sort_menu(h: HWND, at: Option<POINT>) {
             };
             sort_column(h, ST.with_borrow(|st| st.list), col, asc);
         }
-        20..=23 if in_cols => {
+        20..=24 if in_cols => {
             let (col, asc) = folders::pick_sort_col(SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed), id as usize - 20);
             columns::sort_active_column(h, col, asc);
         }
@@ -292,7 +298,7 @@ pub(super) fn sort_menu(h: HWND, at: Option<POINT>) {
             folders::set_col_asc(col, asc);
             columns::sort_active_column(h, col, asc);
         }
-        20..=23 => {
+        20..=24 => {
             let (col, asc) = folders::pick_sort_col(SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed), id as usize - 20);
             SORT_COL.store(col, Relaxed);
             SORT_ASC.store(asc, Relaxed);
@@ -382,6 +388,7 @@ pub(super) fn quick_menu(h: HWND, paths: &[PathBuf], extra: &[(u32, &str)], gdri
         if link_tgt.is_some() {
             add(MENU_LOCATION, "\u{E838}", t!("Открыть расположение файла", "Open file location", ar: "فتح موقع الملف", ja: "ファイルの場所を開く", pt: "Abrir local do arquivo", zh: "打开文件所在的位置", es: "Abrir ubicación del archivo", de: "Dateispeicherort öffnen", fr: "Ouvrir l’emplacement du fichier", tw: "開啟檔案位置", uk: "Відкрити розташування файлу", pl: "Otwórz lokalizację pliku"));
         }
+        reuse(MENU_JUNCTION_TARGET, "\u{E838}");
         if !gdrive_items.is_empty() {
             menu::sep(m);
             let icon_px = ui::sc(16).max(16);
@@ -499,6 +506,9 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
     if !desk() && matches!(paths, [p] if p.is_dir() || (is_lnk(p) && link_target(p).is_some_and(|t| t.is_dir()))) {
         extra.insert(0, (MENU_OPEN_TAB, open_tab_label()));
     }
+    if matches!(paths, [p] if p.is_dir() && junction::read_target(p).is_some()) {
+        extra.insert(0, (MENU_JUNCTION_TARGET, junction::open_target_label()));
+    }
     if !paths.is_empty() && code().is_some() && (paths.len() == 1 || paths.iter().all(|p| p.is_file())) {
         extra.insert(1, (MENU_CODE, code_label()));
     }
@@ -595,6 +605,17 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
             after_job(h);
         }
         Ok(sh::MenuChoice::Custom(MENU_LOCATION)) => if let Some(t) = link_target(&paths[0]) { show_in_folder(&t) },
+        Ok(sh::MenuChoice::Custom(MENU_JUNCTION_TARGET)) => if let Some(t) = junction::read_target(&paths[0]) {
+            if t.exists() {
+                if desk() {
+                    show_in_folder(&t);
+                } else {
+                    go(h, t);
+                }
+            } else {
+                warn(h, &junction::broken_target_msg(&t));
+            }
+        },
         Ok(sh::MenuChoice::Custom(MENU_CALC_SIZE)) => {
             let items = ST.with_borrow(|st| folder_names_for(dir, &st.rows, paths));
             if !items.is_empty() { folder_sizes(h, dir.to_path_buf(), items, None); }

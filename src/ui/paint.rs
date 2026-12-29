@@ -56,12 +56,9 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         button(&ui, okb, &ok_label, if danger { 2 } else { 0 }, hot(ID_OK));
     }
 
-    // settings panel of a plugin (topbar: the OneDrive icon, rust-search: Windows' own search, wintools: app list)
+    // settings panel for Rust Explorer (default file manager option)
     if let Some(i) = SETTINGS.get() {
         ui.shape([0.0, 0.0, w, WIN_H + 1.0], 0.0, argb(0, 160));
-        if PLUGINS[i].name == "wintools" {
-            paint_wt_panel(&ui, w, i, hover);
-        } else {
         let (d, _, closeb) = settings_boxes(w);
         ui.round(d, 4.0, PANEL, BORDER);
         ui.shape([d[0], d[1], d[2], d[1] + 3.0], 0.0, argb(ACCENT, 255));
@@ -70,52 +67,43 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         let inner = rgb(56, 56, 56);
         ui.round(group, 3.0, inner, inner);
         let (sw, t) = (switch_box(w), group[1]);
-        let (label, sub, on) = if PLUGINS[i].name == "rust-explorer-app" {
-            (
-                t!(
-                    "Зарегистрировать как файловый менеджер по умолчанию",
-                    "Register as default file manager",
-                    ja: "既定のファイラーとして登録する",
-                    pt: "Registrar como gerenciador padrão",
-                    zh: "注册为默认文件管理器"
-                ),
-                t!(
-                    "Открывает папки в WinRust Explorer (панель задач Windows остаётся стандартной)",
-                    "Opens folders in WinRust Explorer (keeps the stock Windows taskbar)",
-                    ja: "フォルダーを WinRust Explorer で開きます（タスクバーは純正のまま）",
-                    pt: "Abre pastas no WinRust Explorer (mantém a barra de tarefas do Windows)",
-                    zh: "使用 WinRust Explorer 打开文件夹（保留原版 Windows 任务栏）"
-                ),
-                default_filer_wanted(),
-            )
-        } else if PLUGINS[i].name == "rust-search" {
-            (t!("Оставить поиск Windows включённым", "Keep Windows Search on", ar: "إبقاء Windows Search مفعّلًا", ja: "Windows 検索を有効のままにする", pt: "Manter a pesquisa do Windows ativa", zh: "保持 Windows 搜索启用", es: "Mantener activa la búsqueda de Windows", de: "Windows-Suche eingeschaltet lassen", fr: "Garder la recherche Windows active", tr: "Windows aramasını açık tut", tw: "保持 Windows 搜尋啟用", ko: "Windows 검색을 켜 둔 채로 사용", uk: "Залишити пошук Windows увімкненим", pl: "Pozostaw Wyszukiwanie Windows włączone"), t!("Работает рядом с поиском WinRust, а не заменяется им", "It works next to WinRust's search instead of being replaced", ar: "يعمل بجانب بحث WinRust بدلًا من استبداله", ja: "置き換えずに、WinRust の検索と並べて使えます", pt: "Funciona ao lado da pesquisa da WinRust em vez de ser substituída", zh: "与 WinRust 搜索并存，而不是被取代", es: "Funciona junto a la búsqueda de WinRust en vez de ser reemplazada", de: "Sie läuft neben der WinRust-Suche, statt ersetzt zu werden", fr: "Elle fonctionne à côté de celle de WinRust au lieu d’être remplacée", tr: "WinRust aramasının yerine geçmesi yerine onunla birlikte çalışır", tw: "與 WinRust 搜尋並存，而不是被取代", ko: "WinRust 검색으로 바뀌지 않고 함께 작동합니다", uk: "Працює поруч із пошуком WinRust, а не замінюється ним", pl: "Działa obok wyszukiwarki WinRust, zamiast być zastąpione"), keep_windows_search())
-        } else {
-            (t!("Скрыть значок OneDrive", "Hide the OneDrive icon", ar: "إخفاء أيقونة OneDrive", ja: "OneDrive アイコンを隠す", pt: "Ocultar o ícone do OneDrive", zh: "隐藏 OneDrive 图标", es: "Ocultar el ícono de OneDrive", de: "OneDrive-Symbol ausblenden", fr: "Masquer l’icône OneDrive", tr: "OneDrive simgesini gizle", tw: "隱藏 OneDrive 圖示", uk: "Приховати значок OneDrive", pl: "Ukryj ikonę OneDrive"), t!("Синхронизация продолжает работать", "Sync keeps working", ar: "تستمر المزامنة في العمل", ja: "同期は引き続き動作します", pt: "A sincronização continua funcionando", zh: "同步功能仍可正常使用", es: "La sincronización sigue funcionando", de: "Die Synchronisierung läuft weiter", fr: "La synchronisation continue de fonctionner", tr: "Eşitleme çalışmaya devam eder", tw: "同步處理功能仍可正常運作", uk: "Синхронізація продовжує працювати", pl: "Synchronizacja nadal działa"), od_hidden())
-        };
+        let (label, sub, on) = (
+            t!(
+                "Зарегистрировать как файловый менеджер по умолчанию",
+                "Register as default file manager",
+                ja: "既定のファイラーとして登録する",
+                pt: "Registrar como gerenciador padrão",
+                zh: "注册为默认文件管理器"
+            ),
+            t!(
+                "Открывает папки в WinRust Explorer (панель задач Windows остаётся стандартной)",
+                "Opens folders in WinRust Explorer (keeps the stock Windows taskbar)",
+                ja: "フォルダーを WinRust Explorer で開きます（タスクバーは純正のまま）",
+                pt: "Abre pastas no WinRust Explorer (mantém a barra de tarefas do Windows)",
+                zh: "使用 WinRust Explorer 打开文件夹（保留原版 Windows 任务栏）"
+            ),
+            default_filer_wanted(),
+        );
         ui.text(label, [group[0] + 16.0, t + 12.0, sw[0] - 12.0, t + 32.0], 14.0, 500, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         ui.text(sub, [group[0] + 16.0, t + 32.0, sw[0] - 12.0, t + 52.0], 12.0, 400, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         switch(&ui, sw, on, BUSY.load(Relaxed));
-        if PLUGINS[i].name == "rust-explorer-app" {
-            let (msg, ok) = MSG.lock().unwrap().clone();
-            let (note, note_fg) = if !msg.is_empty() {
-                (msg, if ok { GOOD } else { rgb(255, 176, 168) })
-            } else {
-                (
-                    t!(
-                        "Отключение или удаление вернёт стандартный Проводник Windows.",
-                        "Turning this off or uninstalling restores stock Windows Explorer.",
-                        ja: "オフまたはアンインストールで Windows 純正に復元されます。",
-                        pt: "Desativar ou desinstalar restaura o Explorador padrão do Windows.",
-                        zh: "关闭或卸载后将自动恢复原版 Windows 资源管理器。"
-                    ).into(),
-                    DIM,
-                )
-            };
-            ui.text(&note, [d[0] + 24.0, closeb[1], closeb[0] - 14.0, closeb[3]], 11.5, 400, note_fg, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
-        }
+        let (msg, ok) = MSG.lock().unwrap().clone();
+        let (note, note_fg) = if !msg.is_empty() {
+            (msg, if ok { GOOD } else { rgb(255, 176, 168) })
+        } else {
+            (
+                t!(
+                    "Отключение или удаление вернёт стандартный Проводник Windows.",
+                    "Turning this off or uninstalling restores stock Windows Explorer.",
+                    ja: "オフまたはアンインストールで Windows 純正に復元されます。",
+                    pt: "Desativar ou desinstalar restaura o Explorador padrão do Windows.",
+                    zh: "关闭或卸载后将自动恢复原版 Windows 资源管理器。"
+                ).into(),
+                DIM,
+            )
+        };
+        ui.text(&note, [d[0] + 24.0, closeb[1], closeb[0] - 14.0, closeb[3]], 11.5, 400, note_fg, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
         button(&ui, closeb, t!("Готово", "Done", ar: "تم", ja: "完了", pt: "Concluído", zh: "完成", es: "Listo", de: "Fertig", fr: "Terminé", tr: "Tamamlandı", tw: "完成", uk: "Готово", pl: "Gotowe"), 0, hot(ID_CANCEL));
-        }
     }
 
     if pref_open() {

@@ -36,7 +36,11 @@ pub(super) const ICONS_ONLY: usize = TYPE_BADGES + 1;
 pub(super) const PS_BUTTONS: usize = ICONS_ONLY + 1;
 /// Menu id of "Show OneDrive in the left pane".
 pub(super) const SHOW_ONEDRIVE: usize = PS_BUTTONS + 1;
-pub(super) const CHECKS: usize = SHOW_ONEDRIVE + 1;
+/// Menu id of "Blue diamond markers (◆)".
+pub(super) const ITEM_MARKS: usize = SHOW_ONEDRIVE + 1;
+/// Menu id of "In-folder filter bar".
+pub(super) const FILTER_BAR: usize = ITEM_MARKS + 1;
+pub(super) const CHECKS: usize = FILTER_BAR + 1;
 /// Picture sizes of the named icon views, in logical pixels.
 const VIEWS: [i32; 4] = [256, 96, 48, SMALL];
 
@@ -102,6 +106,8 @@ pub(super) unsafe fn append(m: HMENU) {
         menu::sep(m);
         menu::item(m, COMPACT_VIEW, "\u{E8A9}", compact_label(), compact::on());
         menu::item(m, CHECKS, "\u{E73A}", ui::checks::label(), ui::checks::on());
+        menu::item(m, ITEM_MARKS, "\u{E7C1}", marks::toggle_label(), marks::on());
+        menu::item(m, FILTER_BAR, "\u{E71C}", filter::toggle_label(), filter::bar_enabled());
         menu::item(m, ZEBRA_ROWS, "\u{E700}", ui::zebra::label(), ui::zebra::on());
         menu::item(m, FIT_COLUMNS, "\u{E90C}", ui::fitted::label(), ui::fitted::on());
         menu::item(m, SMOOTH_SCROLL, "\u{E962}", ui::smooth_scroll::label(), ui::smooth_scroll::on());
@@ -171,6 +177,8 @@ pub(super) fn pick(h: HWND, id: usize) {
     if id == SMOOTH_SCROLL { return ui::smooth_scroll::toggle(); }
     if id == NAV_ICONS { return ui::nav_icons::toggle(); }
     if id == SHOW_ONEDRIVE { return toggle_onedrive(h); }
+    if id == ITEM_MARKS { return marks::toggle_enabled(h); }
+    if id == FILTER_BAR { return filter::toggle_bar(h); }
     if id == PS_BUTTONS { return ui::ps_buttons::toggle(); }
     if id == FIT_COLUMNS { return ui::fitted::toggle(); }
     if id == CHECKS { return ui::checks::toggle(); }
@@ -206,7 +214,7 @@ mod tests {
     #[test]
     fn view_menu_ids_are_covered_and_disjoint_from_ownstyle() {
         let range = FIRST..=CHECKS;
-        for id in [FIRST, LIST, DETAILS, COLUMNS, APPLY_ALL, COMPACT_VIEW, ZEBRA_ROWS, SMOOTH_SCROLL, NAV_ICONS, FIT_COLUMNS, TYPE_BADGES, ICONS_ONLY, PS_BUTTONS, SHOW_ONEDRIVE, CHECKS] {
+        for id in [FIRST, LIST, DETAILS, COLUMNS, APPLY_ALL, COMPACT_VIEW, ZEBRA_ROWS, SMOOTH_SCROLL, NAV_ICONS, FIT_COLUMNS, TYPE_BADGES, ICONS_ONLY, PS_BUTTONS, SHOW_ONEDRIVE, ITEM_MARKS, FILTER_BAR, CHECKS] {
             assert!(range.contains(&id), "{id} must stay inside FIRST..=CHECKS");
         }
         const { assert!(CHECKS < ownstyle::FIRST, "View menu ids must stay below ownstyle::FIRST") };

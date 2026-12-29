@@ -710,6 +710,7 @@ mod tip_tests {
         assert_eq!(tip_text(NEW), "Создать");
         assert_eq!(tip_text(SORT), "Сортировка");
         assert_eq!(tip_text(SEARCH), "Поиск");
+        assert_eq!(tip_text(HISTORY), "История операций");
         assert_eq!(tip_text(VIEW), "Просмотр");
         assert_eq!(tip_text(SIDE), "Панель сведений");
         assert_eq!(tip_text(MORE), "Меню папки");
@@ -756,6 +757,8 @@ mod tip_tests {
         assert_eq!(box_of(key_rect(&l, BACK)), box_of(Some(l.back)));
         assert_eq!(box_of(key_rect(&l, NEW)), box_of(Some(l.new)));
         assert_eq!(box_of(key_rect(&l, SORT)), box_of(Some(l.sort)));
+        assert_eq!(box_of(key_rect(&l, HISTORY)), box_of(Some(l.history)));
+        assert!(l.history.left >= l.search.right && l.history.right <= l.view.left, "history icon sits between Search and View");
         assert_eq!(box_of(key_rect(&l, MORE)), box_of(Some(l.more)));
         assert_eq!(box_of(key_rect(&l, CMD + 2)), box_of(l.cmds.get(2).copied()));
         assert_eq!(box_of(key_rect(&l, TAB)), box_of(Some(l.tabs[0])));
@@ -844,7 +847,7 @@ mod new_button_tests {
                 }
                 let mut end = 0;
                 for (key, r) in [(BACK, l.back), (FWD, l.fwd), (UP, l.up), (RELOAD, l.reload),
-                    (NEW, l.new), (SORT, l.sort), (SEARCH, l.search), (VIEW, l.view), (SIDE, l.side), (MORE, l.more)] {
+                    (NEW, l.new), (SORT, l.sort), (SEARCH, l.search), (HISTORY, l.history), (VIEW, l.view), (SIDE, l.side), (MORE, l.more)] {
                     if r.right == r.left { continue; }
                     assert!(r.left >= end && r.right <= cw);
                     assert_eq!(hit(&l, (r.left + r.right) / 2, (r.top + r.bottom) / 2), key);
@@ -872,8 +875,8 @@ mod new_button_tests {
         assert!(l.cmds.windows(2).all(|p| p[0].right <= p[1].left));
         assert!(l.cmds[6].right < l.search.left && l.pill.top > l.search.bottom);
         assert!(l.pill.right - l.pill.left >= sc(120), "the address pill keeps a usable width");
-        let wide = layout(sc(770), 1);
-        assert_eq!(wide.cmds.len(), 7, "all commands fit above the address row");
+        let wide = layout(sc(810), 1);
+        assert_eq!(wide.cmds.len(), 7, "all commands fit above the address row (with History button)");
         assert!(wide.cmds[6].right < wide.search.left && wide.pill.top > wide.search.bottom);
         let narrow = layout(sc(700), 1);
         assert!(narrow.cmds.len() >= 5 && narrow.new.right > narrow.new.left);
@@ -1237,13 +1240,12 @@ mod tab_overflow_tests {
     fn crumbs_prepend_this_pc_before_drive_roots_only() {
         let pc = (crate::pc_label().to_string(), PathBuf::from(THIS_PC));
         assert_eq!(
-            crumbs_of(Path::new(r"D:\Projects\Sample\App")),
+            crumbs_of(Path::new(r"F:\Iron Strike 3 Project\IS3_BAT")),
             vec![
                 pc.clone(),
-                ("D:".into(), PathBuf::from(r"D:\")),
-                ("Projects".into(), PathBuf::from(r"D:\Projects")),
-                ("Sample".into(), PathBuf::from(r"D:\Projects\Sample")),
-                ("App".into(), PathBuf::from(r"D:\Projects\Sample\App")),
+                ("F:".into(), PathBuf::from(r"F:\")),
+                ("Iron Strike 3 Project".into(), PathBuf::from(r"F:\Iron Strike 3 Project")),
+                ("IS3_BAT".into(), PathBuf::from(r"F:\Iron Strike 3 Project\IS3_BAT")),
             ]
         );
         assert_eq!(
@@ -1288,7 +1290,7 @@ mod tab_overflow_tests {
             SendMessageW(glist, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, ghiml);
             let old_drives = DRIVES.replace(vec![
                 Drive { root: r"C:\".into(), title: "System (C:)".into(), kind: "Local disk", cap: Some((100 << 30, 500 << 30)), icon: 0, sys: -1 },
-                Drive { root: r"D:\".into(), title: "Data (D:)".into(), kind: "Local disk", cap: Some((200 << 30, 1 << 40)), icon: 0, sys: -1 },
+                Drive { root: r"F:\".into(), title: "Data (F:)".into(), kind: "Local disk", cap: Some((200 << 30, 1 << 40)), icon: 0, sys: -1 },
             ]);
             let prev = ST.with_borrow_mut(|st| {
                 let old = (st.dir.clone(), std::mem::take(&mut st.rows), std::mem::take(&mut st.groups), st.list, st.glist, st.ghiml, st.thumbs, st.grouped_icons);
@@ -1296,9 +1298,9 @@ mod tab_overflow_tests {
                 st.groups = this_pc_group_titles();
                 st.rows = vec![
                     crate::Row { display_date: None, name: r"C:\".into(), dir: true, size: 0, time: 0, icon: -1, thumb: -1, hdr: false, grp: 0 },
-                    crate::Row { display_date: None, name: r"D:\".into(), dir: true, size: 0, time: 0, icon: -1, thumb: -1, hdr: false, grp: 0 },
-                    crate::Row { display_date: None, name: r"D:\Projects".into(), dir: true, size: SIZE_UNKNOWN, time: 0, icon: -1, thumb: -1, hdr: false, grp: 1 },
-                    crate::Row { display_date: None, name: r"D:\Documents".into(), dir: true, size: SIZE_UNKNOWN, time: 0, icon: -1, thumb: -1, hdr: false, grp: 1 },
+                    crate::Row { display_date: None, name: r"F:\".into(), dir: true, size: 0, time: 0, icon: -1, thumb: -1, hdr: false, grp: 0 },
+                    crate::Row { display_date: None, name: r"F:\futa".into(), dir: true, size: SIZE_UNKNOWN, time: 0, icon: -1, thumb: -1, hdr: false, grp: 1 },
+                    crate::Row { display_date: None, name: r"D:\music".into(), dir: true, size: SIZE_UNKNOWN, time: 0, icon: -1, thumb: -1, hdr: false, grp: 1 },
                 ];
                 st.list = glist;
                 st.glist = glist;

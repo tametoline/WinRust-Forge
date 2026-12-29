@@ -28,6 +28,11 @@ pub(crate) unsafe fn layout_nav_and_list(cw: i32, ch: i32) {
     let side = crate::details::window();
     let dw = crate::details::pane_w((cw - sc(LIST_MARGIN)).max(0), nw);
     let new_list_w = (cw - lx - dw).max(0);
+    let fbar = crate::filter::window();
+    let fbar_h = crate::filter::bar_height().min(h);
+    let fbar_w = (cw - nw - dw).max(0);
+    let content_top = top + fbar_h;
+    let content_h = (h - fbar_h).max(0);
     let dual_on = crate::dual::is_visible();
     let live = NAV_DRAG.get().is_some() || NAV_ANIM_ON.get() || crate::details::dragging() || crate::dual::dragging_splitter();
     if dual_on && let Some((p_main, p_glist, p_active)) = crate::dual::partner_lists() {
@@ -35,8 +40,8 @@ pub(crate) unsafe fn layout_nav_and_list(cw: i32, ch: i32) {
         let sep_w = sc(crate::dual::SPLIT_BAR_W);
         let hdr_h = sc(crate::dual::PANE_HDR_H);
         let (left_w, right_w) = crate::dual::pane_widths(new_list_w, sep_w, ratio, sc(180));
-        let list_y = top + hdr_h;
-        let list_h = (h - hdr_h).max(0);
+        let list_y = content_top + hdr_h;
+        let list_h = (content_h - hdr_h).max(0);
         let left_x = lx;
         let sep_x = lx + left_w;
         let right_x = sep_x + sep_w;
@@ -55,9 +60,10 @@ pub(crate) unsafe fn layout_nav_and_list(cw: i32, ch: i32) {
         let flags = SWP_NOZORDER | SWP_NOACTIVATE | if live { SWP_NOCOPYBITS } else { 0 };
         MoveWindow(nav, 0, top, nw, h, 1);
         if !side.is_null() { MoveWindow(side, cw - dw, top, dw, h, 1); }
-        if !hdr_l.is_null() { SetWindowPos(hdr_l, ptr::null_mut(), left_x, top, left_w, hdr_h, flags); }
-        if !hdr_r.is_null() { SetWindowPos(hdr_r, ptr::null_mut(), right_x, top, right_w, hdr_h, flags); }
-        if !splitter.is_null() { SetWindowPos(splitter, ptr::null_mut(), sep_x, top, sep_w, h, flags); }
+        if !fbar.is_null() && fbar_h > 0 { SetWindowPos(fbar, ptr::null_mut(), nw, top, fbar_w, fbar_h, flags); }
+        if !hdr_l.is_null() { SetWindowPos(hdr_l, ptr::null_mut(), left_x, content_top, left_w, hdr_h, flags); }
+        if !hdr_r.is_null() { SetWindowPos(hdr_r, ptr::null_mut(), right_x, content_top, right_w, hdr_h, flags); }
+        if !splitter.is_null() { SetWindowPos(splitter, ptr::null_mut(), sep_x, content_top, sep_w, content_h, flags); }
         if !main_list.is_null() { SetWindowPos(main_list, ptr::null_mut(), act_x, list_y, act_w, list_h, flags); }
         if !glist.is_null() { SetWindowPos(glist, ptr::null_mut(), act_x, list_y, act_w, list_h, flags); }
         let col_wnd = crate::columns::window();
@@ -124,29 +130,34 @@ pub(crate) unsafe fn layout_nav_and_list(cw: i32, ch: i32) {
     if main_details && new_client_w < old_client_w { fit_browser_columns_opt(main_list, new_client_w, main_suppressed); }
     let list_flags = SWP_NOZORDER | SWP_NOACTIVATE | if live { SWP_NOCOPYBITS } else { 0 };
     let col_wnd = if crate::columns::is_visible() { crate::columns::window() } else { ptr::null_mut() };
-    let count = 1 + (!main_list.is_null() as i32) + (!glist.is_null() as i32) + (!side.is_null() as i32) + (!col_wnd.is_null() as i32);
+    let show_fbar = !fbar.is_null() && fbar_h > 0;
+    let count = 1 + (show_fbar as i32) + (!main_list.is_null() as i32) + (!glist.is_null() as i32) + (!side.is_null() as i32) + (!col_wnd.is_null() as i32);
     let mut hdwp = BeginDeferWindowPos(count);
     if !hdwp.is_null() {
         hdwp = DeferWindowPos(hdwp, nav, ptr::null_mut(), 0, top, nw, h, SWP_NOZORDER | SWP_NOACTIVATE);
         if !hdwp.is_null() && !side.is_null() {
             hdwp = DeferWindowPos(hdwp, side, ptr::null_mut(), cw - dw, top, dw, h, SWP_NOZORDER | SWP_NOACTIVATE | if live { SWP_NOCOPYBITS } else { 0 });
         }
+        if !hdwp.is_null() && show_fbar {
+            hdwp = DeferWindowPos(hdwp, fbar, ptr::null_mut(), nw, top, fbar_w, fbar_h, list_flags);
+        }
         if !hdwp.is_null() && !main_list.is_null() {
-            hdwp = DeferWindowPos(hdwp, main_list, ptr::null_mut(), lx, top, new_list_w, h, list_flags);
+            hdwp = DeferWindowPos(hdwp, main_list, ptr::null_mut(), lx, content_top, new_list_w, content_h, list_flags);
         }
         if !hdwp.is_null() && !glist.is_null() {
-            hdwp = DeferWindowPos(hdwp, glist, ptr::null_mut(), lx, top, new_list_w, h, list_flags);
+            hdwp = DeferWindowPos(hdwp, glist, ptr::null_mut(), lx, content_top, new_list_w, content_h, list_flags);
         }
         if !hdwp.is_null() && !col_wnd.is_null() {
-            hdwp = DeferWindowPos(hdwp, col_wnd, ptr::null_mut(), lx, top, new_list_w, h, list_flags);
+            hdwp = DeferWindowPos(hdwp, col_wnd, ptr::null_mut(), lx, content_top, new_list_w, content_h, list_flags);
         }
         if !hdwp.is_null() { EndDeferWindowPos(hdwp); }
     } else {
         MoveWindow(nav, 0, top, nw, h, 1);
         if !side.is_null() { MoveWindow(side, cw - dw, top, dw, h, 1); }
-        if !main_list.is_null() { MoveWindow(main_list, lx, top, new_list_w, h, 1); }
-        if !glist.is_null() { MoveWindow(glist, lx, top, new_list_w, h, 1); }
-        if !col_wnd.is_null() { MoveWindow(col_wnd, lx, top, new_list_w, h, 1); }
+        if show_fbar { MoveWindow(fbar, nw, top, fbar_w, fbar_h, 1); }
+        if !main_list.is_null() { MoveWindow(main_list, lx, content_top, new_list_w, content_h, 1); }
+        if !glist.is_null() { MoveWindow(glist, lx, content_top, new_list_w, content_h, 1); }
+        if !col_wnd.is_null() { MoveWindow(col_wnd, lx, content_top, new_list_w, content_h, 1); }
     }
     // A height change or a pane can add/remove the scrollbar. Refit Details columns only in Details view,
     // and preserve Small Icons / List column spacing after resizing (#3611).

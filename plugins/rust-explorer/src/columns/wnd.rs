@@ -269,6 +269,7 @@ enum Hit {
     VScrollThumb(usize),
     ColSortChip(usize),
     ColHeader(usize),
+    RowMark(usize, usize),
     Row(usize, usize),
     ColEmpty(usize),
     Preview,
@@ -319,6 +320,13 @@ fn hit_test(st: &ColState, x: i32, y: i32, cw: i32, ch: i32) -> Hit {
             if rel_y >= 0 {
                 let ri = (rel_y / rh) as usize;
                 if ri < col.rows.len() {
+                    if marks::on() && !col.rows[ri].hdr && !is_special_row(&col.rows[ri].name) {
+                        let rr = paint::row_rect_at(col, col_l, col_r, hdr_h, content_h, rh, ri);
+                        let geom = marks::column_mark_geometry(rr);
+                        if marks::pt_in_rect(geom.hit, POINT { x, y }) {
+                            return Hit::RowMark(ci, ri);
+                        }
+                    }
                     return Hit::Row(ci, ri);
                 }
             }
@@ -347,7 +355,21 @@ fn sync_browser_to_active_col(record_history: bool) {
         Some((s.main, col.dir.clone(), col.rows.clone(), col.sort))
     });
     let Some((main, dir, rows, sort)) = info else { return };
-    let changed_dir = ST.with_borrow(|st| st.dir != dir);
+    let prev_dir = ST.with_borrow(|st| st.dir.clone());
+    let changed_dir = prev_dir != dir;
+    if changed_dir && filter::is_active() {
+        if let Some(full) = filter::with_full_rows(&prev_dir, |r| r.to_vec()) {
+            let prev_key = norm_key(&prev_dir);
+            CS.with_borrow_mut(|s| {
+                for col in &mut s.cols {
+                    if norm_key(&col.dir) == prev_key {
+                        col.rows = full;
+                        break;
+                    }
+                }
+            });
+        }
+    }
     SORT_COL.store(sort.0, Relaxed);
     SORT_ASC.store(sort.1, Relaxed);
     ST.with_borrow_mut(|st| {
@@ -355,7 +377,7 @@ fn sync_browser_to_active_col(record_history: bool) {
             t.set_dir(dir.clone());
         }
         st.dir = dir.clone();
-        st.rows = rows;
+        st.rows = rows.clone();
         st.labels.clear();
         st.hidden.clear();
         st.groups.clear();
@@ -364,6 +386,11 @@ fn sync_browser_to_active_col(record_history: bool) {
         }
     });
     if changed_dir {
+        filter::on_dir_changed(main, &dir);
+        if filter::can_filter_dir(&dir) {
+            filter::set_full_rows(&dir, &rows);
+        }
+        unsafe { filter::sync_visibility(main); }
         folders::visited(&dir);
         SEEN_CHANGE.set(listing::changed_at(&dir));
         let (edit, tab, active) = ST.with_borrow(|st| (st.edit, st.tab, st.active));
@@ -451,7 +478,7 @@ pub(super) fn select_item(ci: usize, ri: usize, ctrl: bool, shift: bool) {
                     let want_sort = folders::for_dir(&full_path).0;
                     if let Some((cached_sort, mut cached_rows)) = s.dir_cache.get(&key).cloned() {
                         if cached_sort != want_sort {
-                            listing::sort_rows(&mut cached_rows, want_sort.0, want_sort.1, None);
+                            listing::sort_rows_in(&mut cached_rows, Some(&full_path), want_sort.0, want_sort.1, None);
                             s.dir_cache.insert(key.clone(), (want_sort, cached_rows.clone()));
                         }
                         let mut child = Column::new(full_path, width, want_sort, false);
@@ -557,6 +584,28 @@ fn focus_column_keep(ci: usize) {
     if !hwnd.is_null() {
         unsafe { InvalidateRect(hwnd, ptr::null(), 0); }
     }
+}
+
+/// Toggles the blue diamond quick-marker on row `(ci, ri)` without changing selection or starting a drag.
+fn toggle_column_row_mark(hwnd: HWND, ci: usize, ri: usize) {
+    let info = CS.with_borrow(|s| {
+        let col = s.cols.get(ci)?;
+        let r = col.rows.get(ri)?;
+        if r.hdr || is_special_row(&r.name) {
+            return None;
+        }
+        Some((s.main, crate::exact::row_path(&col.dir, &r.name), col.sort))
+    });
+    let Some((main, path, col_sort)) = info else { return };
+    marks::toggle_path(main, &path);
+    if filter::marked_only() {
+        filter::reapply(main);
+    } else if col_sort.0 == marks::SORT_COL_MARK {
+        sort_column_at(main, ci, col_sort.0, col_sort.1);
+    } else if !hwnd.is_null() {
+        unsafe { InvalidateRect(hwnd, ptr::null(), 0); }
+    }
+    unsafe { dual::invalidate_partner_list(); }
 }
 
 /// Opens the per-column Sort popup menu for column `ci` anchored at `at`.
@@ -740,7 +789,7 @@ pub(super) fn begin_inline_rename(main: HWND) {
         let col_l = col_left_unscrolled(s, ci) - s.scroll_x;
         let col_r = col_l + col_w_px(col);
         let ry = hdr_h_px() + ui::sc(4) + ri as i32 * rh - col.scroll_y;
-        let ex = col_l + ui::sc(32);
+        let ex = col_l + ui::sc(if marks::on() { 40 } else { 32 });
         let ew = (col_r - ex - ui::sc(10)).max(ui::sc(60));
         let eh = (rh - ui::sc(4)).max(ui::sc(18));
         let rect = RECT { left: ex, top: ry + ui::sc(2), right: ex + ew, bottom: ry + ui::sc(2) + eh };
@@ -887,7 +936,7 @@ pub(super) fn drop_target_at(pt: POINT, dragged: &[PathBuf]) -> Option<crate::sh
         unsafe { GetClientRect(s.hwnd, &mut cr); }
         let hit = hit_test(s, pt.x, pt.y, cr.right, cr.bottom);
         let (lit, target) = match hit {
-            Hit::Row(ci, ri) => {
+            Hit::Row(ci, ri) | Hit::RowMark(ci, ri) => {
                 let col = &s.cols[ci];
                 let r = &col.rows[ri];
                 let row_path = crate::exact::row_path(&col.dir, &r.name);
@@ -1015,13 +1064,19 @@ unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             0
         }
         WM_SETCURSOR => {
-            let over_div = CS.with_borrow(|s| {
-                s.hover_divider.is_some()
+            let (over_div, over_mark) = CS.with_borrow(|s| {
+                let d = s.hover_divider.is_some()
                     || s.hover_preview_divider
-                    || matches!(s.drag, Some(DragKind::Divider(_, _, _) | DragKind::PreviewDivider(_, _)))
+                    || matches!(s.drag, Some(DragKind::Divider(_, _, _) | DragKind::PreviewDivider(_, _)));
+                let m = s.hover_mark.is_some() && s.drag.is_none();
+                (d, m)
             });
             if over_div {
                 SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEWE));
+                return 1;
+            }
+            if over_mark {
+                SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND));
                 return 1;
             }
             DefWindowProcW(h, m, wp, lp)
@@ -1128,18 +1183,21 @@ unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let changed = CS.with_borrow_mut(|s| {
                 let mut cr: RECT = std::mem::zeroed();
                 GetClientRect(h, &mut cr);
-                let (new_hover, new_sort, new_div, new_pdiv) = match hit_test(s, x, y, cr.right, cr.bottom) {
-                    Hit::Divider(ci) => (None, None, Some(ci), false),
-                    Hit::PreviewDivider => (None, None, None, true),
-                    Hit::ColSortChip(ci) => (None, Some(ci), None, false),
-                    Hit::Row(ci, ri) => (Some((ci, ri)), None, None, false),
-                    _ => (None, None, None, false),
+                let (new_hover, new_mark, new_sort, new_div, new_pdiv) = match hit_test(s, x, y, cr.right, cr.bottom) {
+                    Hit::Divider(ci) => (None, None, None, Some(ci), false),
+                    Hit::PreviewDivider => (None, None, None, None, true),
+                    Hit::ColSortChip(ci) => (None, None, Some(ci), None, false),
+                    Hit::RowMark(ci, ri) => (Some((ci, ri)), Some((ci, ri)), None, None, false),
+                    Hit::Row(ci, ri) => (Some((ci, ri)), None, None, None, false),
+                    _ => (None, None, None, None, false),
                 };
                 let ch = s.hover != new_hover
+                    || s.hover_mark != new_mark
                     || s.hover_sort != new_sort
                     || s.hover_divider != new_div
                     || s.hover_preview_divider != new_pdiv;
                 s.hover = new_hover;
+                s.hover_mark = new_mark;
                 s.hover_sort = new_sort;
                 s.hover_divider = new_div;
                 s.hover_preview_divider = new_pdiv;
@@ -1153,10 +1211,12 @@ unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_MOUSELEAVE => {
             let changed = CS.with_borrow_mut(|s| {
                 let ch = s.hover.is_some()
+                    || s.hover_mark.is_some()
                     || s.hover_sort.is_some()
                     || s.hover_divider.is_some()
                     || s.hover_preview_divider;
                 s.hover = None;
+                s.hover_mark = None;
                 s.hover_sort = None;
                 s.hover_divider = None;
                 s.hover_preview_divider = false;
@@ -1222,6 +1282,9 @@ unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 Hit::ColHeader(ci) => {
                     focus_column_keep(ci);
                 }
+                Hit::RowMark(ci, ri) => {
+                    toggle_column_row_mark(h, ci, ri);
+                }
                 Hit::Row(ci, ri) => {
                     // If clicking an already-selected item without modifiers, allow drag-out without losing multi-selection
                     let already_multi = !ctrl && !shift && CS.with_borrow(|s| {
@@ -1282,6 +1345,7 @@ unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let hit = CS.with_borrow(|s| hit_test(s, x, y, cr.right, cr.bottom));
             match hit {
                 Hit::Divider(ci) => autofit_column(ci),
+                Hit::RowMark(ci, ri) => toggle_column_row_mark(h, ci, ri),
                 Hit::Row(ci, ri) => {
                     select_item(ci, ri, false, false);
                     activate_primary();
@@ -1297,7 +1361,7 @@ unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(h, &mut cr);
             let hit = CS.with_borrow(|s| hit_test(s, x, y, cr.right, cr.bottom));
-            if let Hit::Row(ci, ri) = hit {
+            if let Hit::Row(ci, ri) | Hit::RowMark(ci, ri) = hit {
                 let candidate = CS.with_borrow(|s| {
                     let col = s.cols.get(ci)?;
                     let r = col.rows.get(ri)?;
@@ -1341,7 +1405,7 @@ unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 Hit::ColHeader(ci) => {
                     open_column_sort_menu(ci, screen_pt);
                 }
-                Hit::Row(ci, ri) => {
+                Hit::Row(ci, ri) | Hit::RowMark(ci, ri) => {
                     let keep_sel = CS.with_borrow(|s| {
                         s.active_col == ci && s.cols.get(ci).is_some_and(|c| c.selected.contains(&ri))
                     });
@@ -1452,7 +1516,7 @@ unsafe extern "system" fn col_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                                 Ok(rows) => {
                                     let mut rvec = rows.clone();
                                     if col.sort != ans.sort {
-                                        listing::sort_rows(&mut rvec, col.sort.0, col.sort.1, None);
+                                        listing::sort_rows_in(&mut rvec, Some(&col.dir), col.sort.0, col.sort.1, None);
                                         s.dir_cache.insert(key.clone(), (col.sort, rvec.clone()));
                                     }
                                     col.rows = rvec;

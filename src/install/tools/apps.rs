@@ -1,51 +1,8 @@
+//! Install/uninstall implementations for WinRust-Forge's three standalone apps (`rust-explorer-app`, `photoview`, `player`).
+//! Uses pure Win32 Registry APIs and COM shortcuts (no `reg.exe import`, no `powershell.exe`).
 use super::*;
 use winrust_common::assoc::{PLAYER_APP, PLAYER_EXTS, PLAYER_PROG, PV_APP, PV_EXTS, PV_PROG};
 
-pub(crate) fn st_install() -> Result<(), String> {
-    let r = tool_install("rust-settings.exe", &st_dir(), Some("WinRust Settings")).and_then(|_| tool_install("rs-wallpaper.exe", &st_dir(), None));
-    // the update ended a playing video wallpaper: start it again (it exits at once when none is chosen)
-    let player = st_dir().join("rs-wallpaper.exe");
-    if player.is_file() {
-        let _ = winrust_common::launch::executable_args(&player, &[]);
-    }
-    // replacing the exe ended the night-light helper (same exe), and the filter then went away for good at the next game or
-    // sleep. Only while it is on: a helper started with the filter off puts neutral colours over a calibrated screen.
-    let exe = st_dir().join("rust-settings.exe");
-    if exe.is_file() && reg_dword(r"HKCU\Software\WinRust\NightLight", "Kelvin").is_some_and(|k| k > 0) {
-        let _ = winrust_common::launch::executable_args(&exe, &["--nightlight"]);
-    }
-    r
-}
-
-pub(crate) fn st_uninstall() -> Result<(), String> {
-    soft("Windows Terminal", i18n::terminal::disable().map_err(|e| e.to_string()));
-    let _ = reg_del_val(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "WinRustWallpaper");
-    tool_remove("rust-settings"); // also ends the night-light helper (same exe)
-    // what the night-light switch left for the user: its autostart value and its setting
-    let _ = reg_del_val(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "WinRustNightLight");
-    let _ = reg_del_tree(r"HKCU\Software\WinRust\NightLight");
-    i18n::adaptive_brightness::restore();
-    // right-click menu entries turned off in Settings (data "WinRust") come back; the user's own blocks stay
-    let blocked = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked";
-    for (id, ty, data) in i18n::reg::values(blocked) {
-        if id.starts_with('{') && i18n::reg::text(ty, &data).as_deref() == Some("WinRust") {
-            let _ = reg_del_val(blocked, &id);
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn ks_install() -> Result<(), String> {
-    tool_install("rust-shortcuts.exe", &ks_dir(), Some("WinRust Shortcuts"))
-}
-
-pub(crate) fn ks_uninstall() -> Result<(), String> {
-    tool_remove("rust-shortcuts");
-    Ok(())
-}
-
-/// rust-explorer as a plain file manager next to the Windows taskbar (#196): nothing replaced, no topbar needed.
-/// The copy has its own name: installing or removing it must not end the rust-explorer that is the shell.
 pub(crate) fn files_dir() -> PathBuf {
     program_files().join("winrust-files")
 }
@@ -75,44 +32,42 @@ pub(crate) fn files_uninstall() -> Result<(), String> {
     Ok(())
 }
 
-/// Also moves an old install out of the real WizTree's folder: the shortcut then points at the new place.
-pub(crate) fn wz_install() -> Result<(), String> {
-    tool_install("wiztree.exe", &wz_dir(), Some("WinRust Disk"))?;
-    wz_drop_old();
-    Ok(())
+fn register_file_viewer(
+    exe: &Path,
+    prog: &str,
+    type_label: &str,
+    app_name: &str,
+    app_desc: &str,
+    cap_subkey: &str,
+    exts: &[&str],
+) -> Result<(), String> {
+    let exe_s = exe.display().to_string();
+    let prog_key = format!(r"HKLM\SOFTWARE\Classes\{prog}");
+    reg_add_str(&prog_key, "", type_label)?;
+    reg_add_str(&format!(r"{prog_key}\shell\open\command"), "", &format!("\"{exe_s}\" \"%1\""))?;
+    let cap_key = format!(r"HKLM\{cap_subkey}");
+    reg_add_str(&cap_key, "ApplicationName", app_name)?;
+    reg_add_str(&cap_key, "ApplicationDescription", app_desc)?;
+    let assoc_key = format!(r"{cap_key}\FileAssociations");
+    for e in exts {
+        reg_add_str(&assoc_key, &format!(".{e}"), prog)?;
+        reg_add_str(&format!(r"HKLM\SOFTWARE\Classes\.{e}\OpenWithProgids"), prog, "")?;
+    }
+    reg_add_str(r"HKLM\SOFTWARE\RegisteredApplications", app_name, cap_subkey)
 }
 
-pub(crate) fn wz_uninstall() -> Result<(), String> {
-    tool_remove("wiztree");
-    wz_drop_old();
-    Ok(())
-}
-
-/// "Open with" entry and a Default apps entry; the default itself stays the user's choice (Windows does not allow setting it from code).
+/// "Open with" entry and Default apps entry for PhotoView (pure Win32 Registry API).
 pub(crate) fn pv_install() -> Result<(), String> {
     tool_install("photoview.exe", &pv_dir(), Some("Photo viewer"))?;
-    // Keep the import in the protected staging directory. A pre-existing register.reg can belong to someone else.
-    with_payload(&[], |dir| {
-        let f = dir.join("register.reg");
-        fs::write(&f, pv_registration()).map_err(|e| format!("{}: {e}", f.display()))?;
-        run("reg", &["import", &f.display().to_string()])
-    })
-}
-
-pub(super) fn pv_registration() -> String {
-    let exe = pv_dir().join("photoview.exe").display().to_string().replace('\\', r"\\");
-    let mut reg = format!(
-        "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\{PV_PROG}]\r\n@=\"Picture\"\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\{PV_PROG}\\shell\\open\\command]\r\n@=\"\\\"{exe}\\\" \\\"%1\\\"\"\r\n\r\n\
-         [HKEY_LOCAL_MACHINE\\SOFTWARE\\WinRust\\PhotoView\\Capabilities]\r\n\"ApplicationName\"=\"{PV_APP}\"\r\n\"ApplicationDescription\"=\"Fast picture viewer\"\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\WinRust\\PhotoView\\Capabilities\\FileAssociations]\r\n"
-    );
-    for e in PV_EXTS {
-        reg += &format!("\".{e}\"=\"{PV_PROG}\"\r\n");
-    }
-    reg += &format!("\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\RegisteredApplications]\r\n\"{PV_APP}\"=\"SOFTWARE\\\\WinRust\\\\PhotoView\\\\Capabilities\"\r\n");
-    for e in PV_EXTS {
-        reg += &format!("\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\.{e}\\OpenWithProgids]\r\n\"{PV_PROG}\"=hex(0):\r\n");
-    }
-    reg
+    register_file_viewer(
+        &pv_dir().join("photoview.exe"),
+        PV_PROG,
+        "Picture",
+        PV_APP,
+        "Fast picture viewer",
+        r"SOFTWARE\WinRust\PhotoView\Capabilities",
+        &PV_EXTS,
+    )
 }
 
 pub(crate) fn pv_uninstall() -> Result<(), String> {
@@ -126,30 +81,18 @@ pub(crate) fn pv_uninstall() -> Result<(), String> {
     Ok(())
 }
 
-/// Standalone Media Player: Start menu shortcut + "Open with" / Default apps entries (no Windows app hijacking).
+/// Standalone Media Player: Start menu shortcut + "Open with" / Default apps entries (pure Win32 Registry API).
 pub(crate) fn pl_install() -> Result<(), String> {
     tool_install("player.exe", &pl_dir(), Some("WinRust Player"))?;
-    with_payload(&[], |dir| {
-        let f = dir.join("register.reg");
-        fs::write(&f, pl_registration()).map_err(|e| format!("{}: {e}", f.display()))?;
-        run("reg", &["import", &f.display().to_string()])
-    })
-}
-
-pub(super) fn pl_registration() -> String {
-    let exe = pl_dir().join("player.exe").display().to_string().replace('\\', r"\\");
-    let mut reg = format!(
-        "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\{PLAYER_PROG}]\r\n@=\"Media file\"\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\{PLAYER_PROG}\\shell\\open\\command]\r\n@=\"\\\"{exe}\\\" \\\"%1\\\"\"\r\n\r\n\
-         [HKEY_LOCAL_MACHINE\\SOFTWARE\\WinRust\\Player\\Capabilities]\r\n\"ApplicationName\"=\"{PLAYER_APP}\"\r\n\"ApplicationDescription\"=\"Fast audio and video player\"\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\WinRust\\Player\\Capabilities\\FileAssociations]\r\n"
-    );
-    for e in PLAYER_EXTS {
-        reg += &format!("\".{e}\"=\"{PLAYER_PROG}\"\r\n");
-    }
-    reg += &format!("\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\RegisteredApplications]\r\n\"{PLAYER_APP}\"=\"SOFTWARE\\\\WinRust\\\\Player\\\\Capabilities\"\r\n");
-    for e in PLAYER_EXTS {
-        reg += &format!("\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\.{e}\\OpenWithProgids]\r\n\"{PLAYER_PROG}\"=hex(0):\r\n");
-    }
-    reg
+    register_file_viewer(
+        &pl_dir().join("player.exe"),
+        PLAYER_PROG,
+        "Media file",
+        PLAYER_APP,
+        "Fast audio and video player",
+        r"SOFTWARE\WinRust\Player\Capabilities",
+        &PLAYER_EXTS,
+    )
 }
 
 pub(crate) fn pl_uninstall() -> Result<(), String> {
@@ -160,38 +103,5 @@ pub(crate) fn pl_uninstall() -> Result<(), String> {
     let _ = reg_del_tree(&format!(r"HKLM\SOFTWARE\Classes\{PLAYER_PROG}"));
     let _ = reg_del_tree(r"HKLM\SOFTWARE\WinRust\Player");
     tool_remove("player");
-    Ok(())
-}
-
-/// Installing = applying: debloat.exe --apply writes an undo file first, uninstalling plays it back.
-pub(crate) fn db_install() -> Result<(), String> {
-    tool_install("debloat.exe", &db_dir(), None)?;
-    out(&db_dir().join("debloat.exe").display().to_string(), &["--apply"]).map(|_| ())
-}
-
-pub(crate) fn db_uninstall() -> Result<(), String> {
-    let exe = db_dir().join("debloat.exe");
-    if exe.is_file() {
-        out(&exe.display().to_string(), &["--undo"])?; // on failure the exe and the undo file stay, so it can be repeated
-    }
-    tool_remove("debloat");
-    Ok(())
-}
-
-/// Installing = removing: purge.exe --apply deletes the bundled apps and telemetry tasks FOR GOOD. Uninstalling only deletes
-/// purge.exe itself; there is nothing to put back. OneDrive, Edge and the apps in everyday use are not part of it (`purge.exe --apply --onedrive --edge --all`).
-pub(crate) fn pu_install() -> Result<(), String> {
-    let update = pu_dir().join("purge.exe").is_file();
-    tool_install("purge.exe", &pu_dir(), None)?;
-    // an update only replaces the exe: removing apps again would take the ones the person has reinstalled since
-    if !update {
-        // Windows refuses some apps on some builds (#296). What is gone is gone: a rollback would only take purge.exe away
-        soft("purge", out(&pu_dir().join("purge.exe").display().to_string(), &["--apply"]).map(|_| ()));
-    }
-    Ok(())
-}
-
-pub(crate) fn pu_uninstall() -> Result<(), String> {
-    tool_remove("purge");
     Ok(())
 }

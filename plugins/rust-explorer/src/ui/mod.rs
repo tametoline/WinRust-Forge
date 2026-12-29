@@ -114,6 +114,7 @@ pub(crate) const SORT: i32 = 21; // the Sort button with its drop-down
 pub(crate) const CAP_MIN: i32 = 22; // integrated titlebar minimize button
 pub(crate) const CAP_MAX: i32 = 23; // integrated titlebar maximize / restore button
 pub(crate) const CAP_CLOSE: i32 = 24; // integrated titlebar close button
+pub(crate) const HISTORY: i32 = 25; // persistent operation history timeline on / off
 pub(crate) const CMD: i32 = 30; // + 0..7: cut, copy, paste, rename, delete (Windows 11 command buttons), PowerShell, PowerShell as administrator
 pub(crate) const CMD_GLYPHS: [&str; 7] = ["\u{E8C6}", "\u{E8C8}", "\u{E77F}", "\u{E8AC}", "\u{E74D}", "\u{E756}", "\u{E7EF}"];
 pub(crate) const CMD_END: i32 = CMD + CMD_GLYPHS.len() as i32;

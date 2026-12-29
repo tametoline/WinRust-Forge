@@ -17,6 +17,7 @@ mod edit;
 mod encode;
 mod frame;
 mod full;
+mod history;
 mod info;
 mod menu;
 mod prefetch;

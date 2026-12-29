@@ -8,17 +8,75 @@ use std::{
     sync::{Mutex, atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}, mpsc},
     time::{Duration, Instant},
 };
-use windows::Win32::UI::Shell::{COPYENGINE_E_SHARING_VIOLATION_DEST, COPYENGINE_E_SHARING_VIOLATION_SRC};
-use windows_sys::Win32::Foundation::{ERROR_CLOUD_FILE_IN_USE, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE};
+use windows::Win32::UI::Shell::{COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_SHARING_VIOLATION_DEST, COPYENGINE_E_SHARING_VIOLATION_SRC};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_CLOUD_FILE_IN_USE, ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, E_ACCESSDENIED};
+use winrust_common::tf;
 
 const LIMIT: Duration = Duration::from_millis(2500);
+const STG_E_SHAREVIOLATION: i32 = 0x8003_0020u32 as i32;
+const STG_E_LOCKVIOLATION: i32 = 0x8003_0021u32 as i32;
 
 pub(super) fn locked(code: i32) -> bool {
     if matches!(windows::core::HRESULT(code), COPYENGINE_E_SHARING_VIOLATION_SRC | COPYENGINE_E_SHARING_VIOLATION_DEST) {
         return true;
     }
+    if matches!(code, STG_E_SHAREVIOLATION | STG_E_LOCKVIOLATION) {
+        return true;
+    }
     [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_USER_MAPPED_FILE, ERROR_CLOUD_FILE_IN_USE].into_iter()
         .any(|e| code == e as i32 || code == windows::core::HRESULT::from_win32(e).0)
+}
+
+/// Errors Windows returns when moving or deleting a folder/file that has an active handle or CWD inside it
+/// (e.g. `MoveFileExW` on a directory with an open handle returns `ERROR_ACCESS_DENIED`, not `ERROR_SHARING_VIOLATION`).
+fn maybe_lock_error(code: i32) -> bool {
+    if windows::core::HRESULT(code) == COPYENGINE_E_ACCESS_DENIED_SRC || code == E_ACCESSDENIED {
+        return true;
+    }
+    [ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY].into_iter()
+        .any(|e| code == e as i32 || code == windows::core::HRESULT::from_win32(e).0)
+}
+
+/// True when `code` is a direct sharing/lock error, OR an access-denied/dir-not-empty error
+/// where kernel/Restart Manager lookup confirms another process currently holds a handle to `path`.
+pub(super) fn locked_for_path(code: i32, path: &Path) -> bool {
+    if locked(code) {
+        return true;
+    }
+    maybe_lock_error(code) && !owners::query_quick(path, Duration::from_millis(350)).is_empty()
+}
+
+/// Formats a concise list of processes locking `path` for fallback error banners/messages.
+pub(crate) fn format_lock_owners(path: &Path) -> Option<String> {
+    let found = owners::query_quick(path, Duration::from_millis(650));
+    if found.is_empty() {
+        return None;
+    }
+    let shown: Vec<String> = found
+        .iter()
+        .take(3)
+        .map(|o| format!("{} (PID {})", o.name, o.id.pid))
+        .collect();
+    let list = if found.len() > 3 {
+        tf!(
+            "{} и ещё {}",
+            "{} (+{} more)",
+            ja: "{} ほか {} 件",
+            shown.join(", "),
+            found.len() - 3
+        )
+    } else {
+        shown.join(", ")
+    };
+    Some(tf!(
+        "Используется процессом: {}",
+        "In use by: {}",
+        ja: "使用中のプロセス: {}",
+        zh: "占用进程：{}",
+        tw: "佔用處理程序：{}",
+        ko: "사용 중인 프로세스: {}",
+        list
+    ))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

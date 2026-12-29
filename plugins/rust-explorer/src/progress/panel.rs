@@ -100,12 +100,32 @@ impl Panel {
         let right = rc.right - pad;
         ui::fill(dc, RECT { left: pad, top: ui::sc(146), right, bottom: ui::sc(147) }, winrust_common::style::mix(p.bg, p.text, 0.15), 0);
         let path = &self.notice.path;
-        line(154, right, &path.file_name().unwrap_or(path.as_os_str()).to_string_lossy(), p.text);
+        let fname = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        let header = tf!(
+            "Файл занят: {}",
+            "In use: {}",
+            ja: "使用中のため操作できません: {}",
+            zh: "正在使用中：{}",
+            tw: "正在使用中：{}",
+            ko: "사용 중: {}",
+            fname
+        );
+        line(154, right, &header, p.text);
         if let Some(owner) = self.owners().get(self.index) {
             let count = self.owners().len();
-            let pos = if count > 1 { format!("{}/{}   ", self.index + 1, count) } else { String::new() };
-            let label = format!("{pos}{}  (PID {})", owner.name, owner.id.pid);
-            line(182, if count > 1 { right - ui::sc(80) } else { right }, &label, p.text);
+            let pos = if count > 1 { format!("{}/{}  ", self.index + 1, count) } else { String::new() };
+            let label = tf!(
+                "{}Процесс: {}  (PID {})",
+                "{}Used by: {}  (PID {})",
+                ja: "{}使用中のプロセス: {}  (PID {})",
+                zh: "{}占用进程：{}  (PID {})",
+                tw: "{}佔用處理程序：{}  (PID {})",
+                ko: "{}사용 중인 프로세스: {}  (PID {})",
+                pos,
+                owner.name,
+                owner.id.pid
+            );
+            line(182, if count > 1 { right - ui::sc(80) } else { right }, &label, p.accent);
             match self.mode {
                 Mode::Confirm => {
                     line(212, right, t!("Можно потерять несохранённые данные.", "Closing this app may lose unsaved changes.", ar: "قد يؤدي إغلاق هذا التطبيق إلى فقدان التغييرات غير المحفوظة.", ja: "アプリを閉じると未保存の変更が失われる場合があります。", pt: "Fechar o app pode causar a perda de alterações não salvas.", zh: "关闭此程序可能会丢失未保存的内容。", cs: "Zavřením aplikace můžete přijít o neuložené změny.", es: "Al cerrar la aplicación, podrías perder los cambios sin guardar.", de: "Beim Schließen können ungespeicherte Änderungen verloren gehen.", fr: "Fermer l’application peut entraîner la perte des modifications non enregistrées.", tr: "Uygulamayı kapatırsanız kaydedilmemiş değişiklikler kaybolabilir.", tw: "關閉此程式可能會遺失尚未儲存的內容。", ko: "앱을 닫으면 저장하지 않은 변경 내용이 손실될 수 있습니다.", uk: "Можна втратити незбережені дані.", pl: "Zamknięcie tej aplikacji może spowodować utratę niezapisanych zmian."), p.accent);

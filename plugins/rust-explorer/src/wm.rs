@@ -63,6 +63,7 @@ pub(crate) const WM_QL_MEDIA: u32 = WM_APP + 61; // MFPlay callback -> Quick Loo
 pub(crate) const WM_TAB_FOLDER_DROP: u32 = WM_APP + 62; // OLE drop of folder(s) onto tab strip -> open in existing or new tab(s)
 pub(crate) const WM_DRIVES: u32 = WM_APP + 64; // background drive inventory/capacity/portable probe -> UI
 pub(crate) const WM_PARTNER_REFRESH: u32 = WM_APP + 65; // background dual-pane inactive folder poll -> UI
+pub(crate) const WM_HISTORY_REVERT_DONE: u32 = WM_APP + 66; // background history selective revert worker -> UI
 
 /// Action dispatched when one or more folders are dropped onto the tab bar.
 #[derive(Debug, PartialEq, Eq)]
@@ -135,6 +136,7 @@ pub(crate) const DROP_TRANSFER: Msg<crate::actions::DropTransfer> = Msg::new(WM_
 pub(crate) const TAB_FOLDER_DROP: Msg<TabFolderDrop> = Msg::new(WM_TAB_FOLDER_DROP);
 pub(crate) const DRIVES_UPDATE: Msg<crate::ui::DriveUpdate> = Msg::new(WM_DRIVES);
 pub(crate) const PARTNER_REFRESH: Msg<crate::dual::PartnerSnapshot> = Msg::new(WM_PARTNER_REFRESH);
+pub(crate) const HISTORY_REVERT_DONE: Msg<crate::history::RevertResult> = Msg::new(WM_HISTORY_REVERT_DONE);
 
 /// Wrapping generation counter shared between UI state and background workers.
 pub(crate) struct Epoch(AtomicU32);
@@ -345,6 +347,9 @@ mod tests {
             ("WM_QL_READY", WM_QL_READY),
             ("WM_QL_MEDIA", WM_QL_MEDIA),
             ("WM_TAB_FOLDER_DROP", WM_TAB_FOLDER_DROP),
+            ("WM_DRIVES", WM_DRIVES),
+            ("WM_PARTNER_REFRESH", WM_PARTNER_REFRESH),
+            ("WM_HISTORY_REVERT_DONE", WM_HISTORY_REVERT_DONE),
         ];
         let mut seen = HashSet::new();
         for &(name, id) in ids {

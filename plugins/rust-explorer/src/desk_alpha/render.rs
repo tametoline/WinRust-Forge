@@ -14,11 +14,11 @@ unsafe fn refresh_layout(list: HWND, cw: i32, ch: i32) {
     // Snapshot without holding ST across icon_of: SHGetFileInfoW can pump COM messages on .lnk shortcuts (#722).
     let Some((dir, mut rows_snap)) = ST.with(|c| {
         let Ok(st) = c.try_borrow() else { return None };
-        let snap: Vec<(String, String, bool, bool, i32)> = st.rows.iter().map(|r| (r.name.clone(), shown_name(&r.name, true), r.dir, r.hdr, r.icon)).collect();
+        let snap: Vec<(String, String, bool, bool, i32, u64)> = st.rows.iter().map(|r| (r.name.clone(), shown_name(&r.name, true), r.dir, r.hdr, r.icon, r.time)).collect();
         Some((st.dir.clone(), snap))
     }) else { RERENDER.set(true); return; };
     let mut resolved = false;
-    for (raw_name, _, is_dir, hdr, icon) in &mut rows_snap {
+    for (raw_name, _, is_dir, hdr, icon, _) in &mut rows_snap {
         if *icon < 0 && !*hdr {
             *icon = crate::icon_of(&dir.join(raw_name.as_str()), *is_dir);
             resolved = true;
@@ -27,7 +27,7 @@ unsafe fn refresh_layout(list: HWND, cw: i32, ch: i32) {
     if resolved {
         let drifted = ST.with(|c| match c.try_borrow_mut() {
             Ok(mut st) if st.dir == dir => {
-                for (i, (raw_name, _, is_dir, _, icon)) in rows_snap.iter().enumerate() {
+                for (i, (raw_name, _, is_dir, _, icon, _)) in rows_snap.iter().enumerate() {
                     if *icon >= 0 {
                         if let Some(r) = st.rows.get_mut(i).filter(|r| r.name == *raw_name && r.dir == *is_dir && r.icon < 0) {
                             r.icon = *icon;
@@ -60,11 +60,13 @@ unsafe fn refresh_layout(list: HWND, cw: i32, ch: i32) {
         let st_bits = SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32;
         let (sel, drop_lit) = ((st_bits & LVIS_SELECTED) != 0, (st_bits & LVIS_DROPHILITED) != 0);
         let max_lbl_w = m.label_w();
-        let (ref raw, ref name, is_dir, hdr, sys_idx) = rows_snap[i];
-        let link = crate::desk_arrow::is_shortcut_name(raw); let clip = if hdr || !crate::clipcue::any() { crate::clipcue::NONE } else { crate::clipcue::state(&dir.join(raw.as_str())) };
+        let (ref raw, ref name, is_dir, hdr, sys_idx, mtime) = rows_snap[i];
+        let link = crate::desk_arrow::is_shortcut_name(raw);
+        let junction = !link && is_dir && !hdr && crate::junction::is_junction_row(Some(&dir), raw, mtime);
+        let clip = if hdr || !crate::clipcue::any() { crate::clipcue::NONE } else { crate::clipcue::state(&dir.join(raw.as_str())) };
         let (tile, _, lbl_top) = m.tile(cx, iy, label_height(name, max_lbl_w, &m, sel), cw, ch);
         let thumb_path = crate::desk_thumbs::thumb_path(&dir, raw, is_dir, hdr);
-        items.push(ItemLayout { idx: i, name: name.clone(), sys_idx, link, thumb_path, cx, iy, lbl_top, max_lbl_w, tile, sel, drop_lit, clip, m });
+        items.push(ItemLayout { idx: i, name: name.clone(), sys_idx, link, junction, thumb_path, cx, iy, lbl_top, max_lbl_w, tile, sel, drop_lit, clip, m });
     }
     let sizes: Vec<i32> = items.iter().map(|it| it.m.icon_px).chain([icon_px]).collect();
     desk_icons::keep_sizes(&sizes);
@@ -103,9 +105,10 @@ unsafe fn fill_bg_dirty(surf: &mut Surface, dirty: RECT, live: bool, cutouts: &[
     }
 }
 
-/// The shortcut arrow, in the same square as the icon: its own canvas already puts it bottom-left.
-unsafe fn draw_link_arrow(g: *mut GpGraphics, x: i32, y: i32, px: i32, faded: bool) {
-    let arrow = crate::desk_arrow::get(px); if arrow.is_null() { return; }
+/// The shortcut or junction arrow, in the same square as the icon: its own canvas already puts it bottom-left.
+unsafe fn draw_link_arrow(g: *mut GpGraphics, x: i32, y: i32, px: i32, faded: bool, junction: bool) {
+    let arrow = if junction { crate::desk_arrow::get_junction(px) } else { crate::desk_arrow::get(px) };
+    if arrow.is_null() { return; }
     if faded { draw_faded(g, arrow, x, y, px); } else { GdipDrawImageRectI(g, arrow as *mut GpImage, x, y, px, px); }
 }
 
@@ -186,6 +189,7 @@ pub(super) unsafe fn render_core(list: HWND, dirty_opt: Option<RECT>, paint_dc: 
             let thumb = it.thumb_path.as_ref().map_or(ptr::null_mut(), |p| crate::desk_thumbs::get(p, icon_px));
             if thumb.is_null() { let _ = desk_icons::ensure_cached(it.sys_idx, icon_px); }
             if it.link { let _ = crate::desk_arrow::ensure(icon_px); }
+            if it.junction { let _ = crate::desk_arrow::ensure_junction(icon_px); }
             if let Some(p) = &it.thumb_path { crate::desk_thumbs::ensure(list, p, icon_px); }
         }
     }
@@ -230,11 +234,11 @@ pub(super) unsafe fn render_core(list: HWND, dirty_opt: Option<RECT>, paint_dc: 
                     let gp_icon = if gp_thumb.is_null() { desk_icons::get_cached(it.sys_idx, icon_px) } else { gp_thumb };
                     if !gp_icon.is_null() && it.clip == crate::clipcue::CUT {
                         draw_faded(g, gp_icon, ix, iy, icon_px); // cut: half-faded, like Explorer
-                        if it.link { draw_link_arrow(g, ix, iy, icon_px, true); }
+                        if it.link || it.junction { draw_link_arrow(g, ix, iy, icon_px, true, it.junction); }
                     }
                     else if !gp_icon.is_null() {
                         GdipDrawImageRectI(g, gp_icon as *mut GpImage, ix, iy, icon_px, icon_px);
-                        if it.link { draw_link_arrow(g, ix, iy, icon_px, false); }
+                        if it.link || it.junction { draw_link_arrow(g, ix, iy, icon_px, false, it.junction); }
                     }
                     if it.clip == crate::clipcue::COPY { draw_rounded_rect(g, it.tile, rad, 0, Some((argb(150, accent), 1.0))); } // copied: a thin accent outline
                     if !(edit_snap.is_some() && it.sel) {

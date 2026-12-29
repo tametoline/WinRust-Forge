@@ -111,10 +111,12 @@ fn same_bytes(a: &Path, b: &Path, len: u64) -> std::io::Result<bool> {
     }
 }
 
-/// Removes from the source what was copied to `dst`; what could not be removed goes into `left`.
+/// Removes from the source what was copied to `dst`; locked items open the locking-process prompt
+/// (Retry / Skip / Switch to app / Close app) instead of aborting with a generic OS error.
 /// Returns `true` when every walked entry under `root` was removed (or already gone).
-fn remove_copied(root: &Path, dst: &Path, under: &Under, entries: &[Entry], left: &mut Vec<(PathBuf, std::io::Error)>) -> bool {
+fn remove_copied(root: &Path, dst: &Path, under: &Under, entries: &[Entry], p: &Progress, left: &mut Vec<(PathBuf, std::io::Error)>) -> bool {
     let before = left.len();
+    let mut skipped_any = false;
     // A skipped descendant splits a top-level move into smaller complete subtrees.
     // Match source paths, including when the destination got a free name.
     for (src, _, size) in under.of(root).into_iter().map(|i| &entries[i]) {
@@ -122,6 +124,15 @@ fn remove_copied(root: &Path, dst: &Path, under: &Under, entries: &[Entry], left
         let copy = if relative.as_os_str().is_empty() { dst.to_owned() } else { dst.join(relative) };
         let r = if size.is_some() && changed_since_copy(src, &copy) {
             Err(std::io::Error::other(t!("файл изменился во время копирования", "the file changed while it was being copied", ar: "تغيّر الملف أثناء نسخه", ja: "コピー中にファイルが変更されました", pt: "o arquivo mudou durante a cópia", zh: "文件在复制过程中发生了变化", es: "el archivo cambió durante la copia", de: "die Datei wurde während des Kopierens geändert", fr: "le fichier a changé pendant la copie", tr: "dosya kopyalanırken değişti", tw: "檔案在複製期間已變更", uk: "файл змінився під час копіювання", pl: "plik zmienił się podczas kopiowania")))
+        } else if p.interactive.load(Relaxed) {
+            match p.run_item(src, || remove_entry(src, size.is_none())) {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    skipped_any = true;
+                    continue;
+                }
+                Err(e) => Err(e),
+            }
         } else {
             remove_entry(src, size.is_none())
         };
@@ -129,7 +140,7 @@ fn remove_copied(root: &Path, dst: &Path, under: &Under, entries: &[Entry], left
             if e.kind() != std::io::ErrorKind::NotFound { left.push((src.clone(), e)); }
         }
     }
-    left.len() == before
+    !skipped_any && left.len() == before
 }
 
 pub(super) fn finish_move_with(tops: &[(PathBuf, PathBuf)], entries: &[Entry], p: &Progress, mut wait: impl FnMut() -> bool) -> Result<Copied, MoveError> {
@@ -144,12 +155,16 @@ pub(super) fn finish_move_with(tops: &[(PathBuf, PathBuf)], entries: &[Entry], p
             break;
         }
         p.set_current(src);
-        if remove_copied(src, dst, &under, entries, &mut left) {
+        if remove_copied(src, dst, &under, entries, p, &mut left) {
             moved.push((src.clone(), dst.clone()));
         }
     }
     if let Some((path, e)) = left.first() {
-        let message = tf!("Скопировано, но не удалось удалить {}: {}", "Copied, but {} could not be removed: {}", ar: "نُسخ، لكن تعذرت إزالة {}: {}", ja: "コピーしましたが、{} を削除できませんでした: {}", pt: "Copiado, mas não foi possível remover {}: {}", zh: "已复制，但无法删除 {}：{}", es: "Copiado, pero no se pudo eliminar {}: {}", de: "Kopiert, aber {} konnte nicht entfernt werden: {}", fr: "Copié, mais impossible de supprimer {} : {}", tr: "Kopyalandı, ancak {} kaldırılamadı: {}", tw: "已複製，但無法刪除 {}：{}", uk: "Скопійовано, але не вдалося видалити {}: {}", pl: "Skopiowano, ale nie udało się usunąć {}: {}", path.display(), e);
+        let mut message = tf!("Скопировано, но не удалось удалить {}: {}", "Copied, but {} could not be removed: {}", ar: "نُسخ، لكن تعذرت إزالة {}: {}", ja: "コピーしましたが、{} を削除できませんでした: {}", pt: "Copiado, mas não foi possível remover {}: {}", zh: "已复制，但无法删除 {}：{}", es: "Copiado, pero no se pudo eliminar {}: {}", de: "Kopiert, aber {} konnte nicht entfernt werden: {}", fr: "Copié, mais impossible de supprimer {} : {}", tr: "Kopyalandı, ancak {} kaldırılamadı: {}", tw: "已複製，但無法刪除 {}：{}", uk: "Скопійовано, але не вдалося видалити {}: {}", pl: "Skopiowano, ale nie udało się usunąć {}: {}", path.display(), e);
+        if let Some(lockers) = crate::in_use::format_lock_owners(path) {
+            message.push('\n');
+            message.push_str(&lockers);
+        }
         return Err(MoveError { message, moved });
     }
     if cancelled {

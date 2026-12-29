@@ -102,6 +102,10 @@ pub(crate) unsafe fn handle_list_key(h: HWND, vk: u32, mods: u32) -> bool {
         nav(h, true); // Esc closes the search, as in Explorer
         return true;
     }
+    if vk == 0x1B && mods == 0 && !desk() && filter::is_active() {
+        filter::clear_and_restore(h, true);
+        return true;
+    }
     // F6 switches focus between Left and Right panes in dual-pane mode
     if vk == 0x75 && mods == 0 && !desk() && dual::toggle_active_pane(h) {
         return true;
@@ -160,10 +164,10 @@ pub(crate) unsafe fn handle_list_key(h: HWND, vk: u32, mods: u32) -> bool {
                 toggle_show_hidden();
                 reload_kept(h);
             }
-            Action::ExplorerRefresh if ui::recent() => { rowicons::refresh_types(); gdrive::refresh(); thumbicons::clear_cache(); listing::pictures::clear_caches(); show_recent(h); }
+            Action::ExplorerRefresh if ui::recent() => { rowicons::refresh_types(); gdrive::refresh(); junction::clear_cache(); thumbicons::clear_cache(); listing::pictures::clear_caches(); show_recent(h); }
             Action::ExplorerRefresh => { // reload, then keep the selected rows (the renamed file) selected and in view
                 if showing_drives() { ui::nav_refresh(); }
-                if !desk() { rowicons::refresh_types(); gdrive::refresh(); thumbicons::clear_cache(); listing::pictures::clear_caches(); }
+                if !desk() { rowicons::refresh_types(); gdrive::refresh(); junction::clear_cache(); thumbicons::clear_cache(); listing::pictures::clear_caches(); }
                 forget_sizes();
                 reload_kept(h);
             }

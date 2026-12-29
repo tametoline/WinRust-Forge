@@ -27,6 +27,7 @@ impl From<String> for JobError {
 
 pub(super) fn begin(_h: isize, what: String) -> Option<Arc<Progress>> {
     let p = Progress::new(what);
+    p.interactive.store(true, Relaxed);
     with_jobs(|m| { m.insert(p.id, p.clone()); });
     if !unsafe { crate::progress::show(p.id, &p.what) } {
         with_jobs(|m| { m.remove(&p.id); });

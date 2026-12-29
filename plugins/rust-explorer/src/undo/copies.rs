@@ -105,6 +105,23 @@ impl CopyRecord {
     pub(crate) fn unchanged(&self, running: impl Fn() -> bool) -> bool {
         self.stamp.is_some() && self.stamp == snapshot(&self.dst, &running)
     }
+
+    pub(crate) fn stamp_pair(&self) -> Option<(u64, u64)> {
+        self.stamp.map(|s| (s.count, s.sum))
+    }
+
+    pub(crate) fn src_path(&self) -> &Path {
+        &self.src
+    }
+
+    pub(crate) fn dst_path(&self) -> &Path {
+        &self.dst
+    }
+}
+
+/// Verifies that a previously copied destination `dst` still matches its persisted `(count, sum)` stamp.
+pub(crate) fn unchanged_with_stamp(dst: &Path, stamp: (u64, u64)) -> bool {
+    snapshot(dst, &|| true) == Some(Stamp { count: stamp.0, sum: stamp.1 })
 }
 
 pub(super) fn undo(h: HWND, items: &[CopyRecord]) -> UndoOutcome {

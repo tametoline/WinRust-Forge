@@ -23,7 +23,7 @@ pub unsafe fn paint_status(h: HWND) {
     let dc = FRAME.with(|f| f.get(wdc, cr.right, cr.bottom));
     if dc.is_null() { EndPaint(h, &ps); return; }
     // The window paints the left margin. The list and its header paint the right one, before the scrollbar.
-    let (top, bottom) = (chrome_height(cr.right), cr.bottom - sc(STATUS_H));
+    let (top, bottom) = (chrome_height(cr.right) + crate::filter::bar_height(), cr.bottom - sc(STATUS_H));
     let nav = NAVWND.get() as HWND;
     let mut nw = if cr.right > sc(760) { sc(clamp_nav_w(nav_w_vis().round() as i32, cr.right, SCALE.get())) } else { 0 };
     if !nav.is_null() {
@@ -85,12 +85,15 @@ pub unsafe fn paint_status(h: HWND) {
         let load_msg = crate::listing::loading_status_text();
         let is_loading = load_msg.is_some();
         let left = load_msg.or_else(crate::jobs::status_text).unwrap_or(left); // slow folder load, or a copy/packing/unpacking job
+        let sort_i = SORT_COL.load(Relaxed);
+        let sort_i = if sort_i == crate::marks::SORT_COL_MARK && !crate::marks::on() { 0 } else { sort_i.min(4) };
         let by = [
             t!("Имя", "Name", ar: "الاسم", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름", uk: "Ім'я", de: "Name", pl: "Nazwa"),
             t!("Дата", "Date", ar: "التاريخ", ja: "日付", pt: "Data", zh: "日期", es: "Fecha", de: "Datum", tr: "Tarih", tw: "日期", ko: "날짜", uk: "Дата", pl: "Data"),
             t!("Тип", "Type", ar: "النوع", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型", ko: "유형", uk: "Тип", pl: "Typ"),
             t!("Размер", "Size", ar: "الحجم", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기", uk: "Розмір", pl: "Rozmiar"),
-        ][SORT_COL.load(Relaxed).min(3)];
+            crate::marks::sort_label(),
+        ][sort_i];
         let right = format!("{by} {}", if SORT_ASC.load(Relaxed) { "\u{2191}" } else { "\u{2193}" });
         let f = font(12, 400, ui_face()) as HFONT;
         let of = SelectObject(dc, f);

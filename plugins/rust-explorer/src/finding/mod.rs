@@ -92,6 +92,7 @@ fn search_title(q: &str, n: usize, where_: &str, more: &str, live: bool) -> Stri
 fn prepare_search_list(h: HWND, q: &str, rows: Vec<Row>, where_: &str, more: &str, live: bool) {
     SEARCH_LIVE.store(live, Relaxed);
     ui::set_search(Some(q.to_string()));
+    filter::on_search_started(h);
     drop_waiting(None);
     show_title(h, q, rows.len(), where_, more, live);
     unsafe { InvalidateRect(ST.with_borrow(|st| st.tab), ptr::null(), 0) };

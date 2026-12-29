@@ -11,7 +11,7 @@ unsafe fn overflow(h: HWND, l: &Layout) -> i32 {
         (BACK, l.back, "\u{E72B}", back), (FWD, l.fwd, "\u{E72A}", fwd),
         (UP, l.up, "\u{E74A}", true), (RELOAD, l.reload, "\u{E72C}", true),
         (NEW, l.new, "\u{E710}", new), (SORT, l.sort, "\u{E8CB}", can_sort), (SEARCH, l.search, "\u{E721}", true),
-        (VIEW, l.view, "\u{E8FD}", true), (SIDE, l.side, "\u{E946}", true),
+        (HISTORY, l.history, "\u{E81C}", true), (VIEW, l.view, "\u{E8FD}", true), (SIDE, l.side, "\u{E946}", true),
     ];
     let mut hidden = items.into_iter().filter(|(_, r, _, enabled)| *enabled && r.right <= r.left).peekable();
     let cmd_n = ps_buttons::count();
@@ -19,7 +19,7 @@ unsafe fn overflow(h: HWND, l: &Layout) -> i32 {
     if !commands && hidden.peek().is_none() { return MORE; }
     let m = CreatePopupMenu();
     for (key, _, glyph, _) in hidden {
-        menu::item(m, key as usize, glyph, tip_text(key), key == SIDE && crate::details::enabled());
+        menu::item(m, key as usize, glyph, tip_text(key), (key == SIDE && crate::details::enabled()) || (key == HISTORY && crate::history::enabled()));
     }
     if commands {
         for (i, glyph) in CMD_GLYPHS[..cmd_n].iter().enumerate().skip(l.cmds.len()) {
@@ -285,7 +285,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let k = if k == MORE { overflow(GetParent(h), &l) } else { k };
             if k == 0 { return 0; } // dismissed the overflow menu
             let (act, idx) = match k {
-                k if (CMD..CMD_END).contains(&k) => (k as usize - CMD as usize + 10, 0), NEW => (24, 0), SORT => (31, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), MORE => (23, 0), SCOPE => (25, 0), SIDE => (26, 0), PLUS => (3, 0),
+                k if (CMD..CMD_END).contains(&k) => (k as usize - CMD as usize + 10, 0), NEW => (24, 0), SORT => (31, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), HISTORY => (35, 0), VIEW => (8, 0), MORE => (23, 0), SCOPE => (25, 0), SIDE => (26, 0), PLUS => (3, 0),
                 k if (TAB..CLOSE).contains(&k) => (1, (k - TAB) as isize),
                 _ => return 0,
             };

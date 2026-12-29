@@ -449,6 +449,14 @@ pub(crate) unsafe fn paint_chrome(hwnd: HWND) {
         let ink = if !enabled { off() } else if k == RELOAD && load_vis { pal().accent } else { pal().text };
         text(dc, g, r, ink, DT_CENTER);
     }
+    // the history timeline toggle (between Search and View): lit while the pane is shown
+    if l.history.right > l.history.left {
+        let hist_on = crate::history::enabled();
+        let hist_base = if hist_on { mix(pal().bg, pal().accent, 0.16) } else { pal().bg };
+        if hist_on { fill(dc, l.history, hist_base, sc(8)); }
+        glow(dc, HISTORY, l.history, hist_base, pal().hover, sc(8), hot == HISTORY);
+        text(dc, "\u{E81C}", l.history, if hist_on { pal().accent } else { pal().text }, DT_CENTER);
+    }
     // the details pane toggle: lit while the pane is shown
     if l.side.right > l.side.left {
         let side_on = crate::details::enabled();

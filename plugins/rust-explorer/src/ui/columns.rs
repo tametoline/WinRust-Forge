@@ -195,7 +195,7 @@ pub unsafe fn measure_columns(list: HWND, keep: bool) {
     let (f_reg, f_bold) = (list_fonts().1 as HFONT, font(13, 600, ui_face()) as HFONT); // the detail font is cached
     let search = searching();
     let drives = ST.with_borrow(|st| this_pc(&st.dir)) && !search;
-    let sorted = if drives { 4 } else { SORT_COL.load(Relaxed).min(3) }; // This PC draws no sort arrow
+    let sorted = if drives { usize::MAX } else { SORT_COL.load(Relaxed) }; // This PC and non-column sorts (e.g. Mark) draw no header arrow
     let mut min = [0i32; 3];
     for (k, m) in min.iter_mut().enumerate() {
         let i = k + 1;

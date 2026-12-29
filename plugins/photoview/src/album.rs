@@ -35,13 +35,19 @@ pub(super) fn parse_order(text: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Only delete auto-generated temporary order files placed in `%TEMP%` by `rust-explorer`.
+/// Only delete auto-generated order handoff files placed in `%LOCALAPPDATA%\WinRust\photoview-order`
+/// (or legacy `%TEMP%`) by `rust-explorer`.
 pub(super) fn should_cleanup_order(path: &Path) -> bool {
-    let temp = std::env::temp_dir();
     let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
-    let in_temp = path.parent().is_some_and(|p| norm(p).eq_ignore_ascii_case(&norm(&temp)));
+    let Some(parent) = path.parent() else { return false };
+    let parent_norm = norm(parent);
+    let in_local_cache = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|base| PathBuf::from(base).join("WinRust").join("photoview-order"))
+        .is_some_and(|dir| parent_norm.eq_ignore_ascii_case(&norm(&dir)));
+    let in_temp = parent_norm.eq_ignore_ascii_case(&norm(&std::env::temp_dir()));
     let named = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("winrust-pv-order-"));
-    in_temp && named
+    (in_local_cache || in_temp) && named
 }
 
 /// Reads an ordered picture list written by `rust-explorer` (`--order <file>`).
@@ -101,6 +107,12 @@ mod tests {
         let temp_other = std::env::temp_dir().join("my-list.txt");
         let user_order = PathBuf::from(r"C:\Users\me\winrust-pv-order-1.txt");
         assert!(should_cleanup_order(&temp_order));
+        if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let local_order = PathBuf::from(&base).join("WinRust").join("photoview-order").join("winrust-pv-order-456-1.txt");
+            let local_other = PathBuf::from(&base).join("WinRust").join("photoview-order").join("notes.txt");
+            assert!(should_cleanup_order(&local_order));
+            assert!(!should_cleanup_order(&local_other));
+        }
         assert!(!should_cleanup_order(&temp_other));
         assert!(!should_cleanup_order(&user_order));
     }

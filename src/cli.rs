@@ -42,17 +42,14 @@ fn install_preview(args: Result<preview::PreviewArgs<'_>, preview::PreviewError>
         }
     };
 
-    let wt_sel = req.wintools.unwrap_or_else(wt_effective_selection);
     let rows: Vec<(&str, String, Option<Vec<&'static str>>)> = indices.into_iter().map(|i| {
         let plugin = &PLUGINS[i];
-        let (warning, tools) = if plugin.name == "wintools" {
-            (wt_warning(wt_sel, plugin.warn.get()), Some(wt_sel.ids()))
-        } else if plugin.actions.is_some() {
-            (kept_text(plugin.name).unwrap_or(plugin.warn.get()).to_string(), None)
+        let warning = if plugin.actions.is_some() {
+            plugin.warn.get().to_string()
         } else {
-            (plugin.desc.get().to_string(), None)
+            plugin.desc.get().to_string()
         };
-        (plugin.name, warning, tools)
+        (plugin.name, warning, None)
     }).collect();
     let document = preview::json_with_tools(rows.iter().map(|(n, w, t)| (*n, w.as_str(), t.clone())));
     let mut stdout = std::io::stdout().lock();
@@ -111,11 +108,10 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         None if a == "--lang" => args.get(i + 1).cloned(),
         None => None,
     });
-    let (wt_sel, raw_words) = match wintools::extract_wintools_arg(args) {
+    let (_wt_sel, raw_words) = match wintools::extract_wintools_arg(args) {
         Ok(v) => v,
         Err(e) => return { say(&wintools::format_wintools_error(&e)); 2 },
     };
-    set_wt_target(wt_sel);
     let mut words: Vec<&str> = Vec::new();
     let mut skip = false;
     for a in raw_words {
@@ -159,22 +155,15 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             };
             if !yes {
                 for &i in &idx {
-                    let warn = if PLUGINS[i].name == "wintools" {
-                        wt_warning(wt_sel.unwrap_or_else(wt_effective_selection), PLUGINS[i].warn.get())
-                    } else {
-                        kept_text(PLUGINS[i].name).unwrap_or(PLUGINS[i].warn.get()).to_string()
-                    };
+                    let warn = PLUGINS[i].warn.get();
                     say(&format!("{}: {}", PLUGINS[i].name, warn));
-                    if let Some(note) = (PLUGINS[i].name == RUST_EXPLORER).then(rx_guests_note).flatten() {
-                        say(&note);
-                    }
                 }
                 return { say(t!("Ничего не изменено. Повторите с --yes, чтобы установить.", "Nothing changed. Repeat with --yes to install.", ar: "لم يتغير شيء. كرر الأمر مع --yes للتثبيت.", ja: "何も変更していません。--yes を付けてやり直してください。", pt: "Nada foi alterado. Repita com --yes para instalar.", zh: "没有任何更改。请加上 --yes 重新执行以安装。", es: "No se cambió nada. Repite con --yes para instalar.", de: "Nichts geändert. Zum Installieren mit --yes wiederholen.", fr: "Aucune modification. Relancez avec --yes pour installer.", tr: "Hiçbirşey değişikliğe uğramadı Lütfen indirmeyi --yes yazarak tekrar deneyin.", tw: "沒有任何變更。請加上 --yes 重新執行以安裝。", uk: "Нічого не змінено. Повторіть із --yes, щоб встановити.", pl: "Nic nie zmieniono. Powtórz z --yes, aby zainstalować.")); 2 };
             }
             // one that fails or is already there does not stop the rest
             let mut failed = false;
             for i in idx {
-                if (PLUGINS[i].installed)() && !(PLUGINS[i].name == "wintools" && wt_sel.is_some()) {
+                if (PLUGINS[i].installed)() {
                     say(&tf!("{} уже установлен", "{} is already installed", ar: "{} مثبّت بالفعل", ja: "{} はインストール済みです", pt: "{} já está instalado", zh: "{} 已经安装", es: "{} ya está instalado", de: "{} ist bereits installiert", fr: "{} est déjà installé", tr: "{} zaten inik aslanım", tw: "{} 已經安裝", uk: "{} уже встановлено", pl: "{} jest już zainstalowany", PLUGINS[i].name));
                     continue;
                 }
@@ -207,17 +196,10 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             Some(i) if !(PLUGINS[i].installed)() => return { say(&tf!("{n} не установлен (используйте install)", "{n} is not installed (use install)", ar: "{n} غير مثبّت (استخدم install)", ja: "{n} はインストールされていません (install を使用してください)", pt: "{n} não está instalado (use install)", zh: "{n} 未安装（请使用 install）", es: "{n} no está instalado (usa install)", de: "{n} ist nicht installiert (install verwenden)", fr: "{n} n’est pas installé (utilisez install)", tr: "{n} inik değil (indirmeyi kullansana :( )", tw: "{n} 尚未安裝（請使用 install）", uk: "{n} не встановлено (використовуйте install)", pl: "{n} nie jest zainstalowany (użyj install)")); 2 },
             Some(i) => match update_action(n, PLUGINS[i].group != CLEANUP, yes) {
                 UpdateAction::Confirm => {
-                    let warn = if PLUGINS[i].name == "wintools" {
-                        wt_warning(wt_sel.unwrap_or_else(wt_effective_selection), PLUGINS[i].warn.get())
-                    } else {
-                        PLUGINS[i].warn.get().to_string()
-                    };
-                    say(&format!("{}: {}", PLUGINS[i].name, warn));
+                    say(&format!("{}: {}", PLUGINS[i].name, PLUGINS[i].warn.get()));
                     return { say(t!("Ничего не изменено. Повторите с --yes, чтобы обновить.", "Nothing changed. Repeat with --yes to update.", ar: "لم يتغير شيء. كرر الأمر مع --yes للتحديث.", ja: "何も変更していません。--yes を付けてやり直してください。", pt: "Nada foi alterado. Repita com --yes para atualizar.", zh: "没有任何更改。请加上 --yes 重新执行以更新。", es: "No se cambió nada. Repite con --yes para actualizar.", de: "Nichts geändert. Zum Aktualisieren mit --yes wiederholen.", fr: "Aucune modification. Relancez avec --yes pour mettre à jour.", tr: "Hiçbir şey değiştirilmedi. Güncellemek için --yes ile tekrar deneyin.", tw: "沒有任何變更。請加上 --yes 重新執行以更新。", uk: "Нічого не змінено. Повторіть із --yes, щоб оновити.", pl: "Nic nie zmieniono. Powtórz z --yes, aby zaktualizować.")); 2 };
                 }
-                UpdateAction::RefreshPurge => tool_install("purge.exe", &pu_dir(), None).map(|_| n.to_string()),
-                UpdateAction::RefreshDebloat => tool_install("debloat.exe", &db_dir(), None).map(|_| n.to_string()),
-                UpdateAction::Install => install_plugin(i),
+                UpdateAction::RefreshPurge | UpdateAction::RefreshDebloat | UpdateAction::Install => install_plugin(i),
             },
         },
         ["uninstall", n] => match plugin_index(n) {
@@ -288,10 +270,6 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         }
         ["autoupdate", "on"] => set_autoupdate(true),
         ["autoupdate", "off"] => set_autoupdate(false),
-        ["try", rest @ ..] if rest.len() <= 1 => match minutes(rest.first().copied()) {
-            Some(m) => trial(m),
-            None => return { say(usage); 2 },
-        },
         ["rollback"] if yes => rollback(Settings::Keep),
         ["rollback", "--settings"] if yes => rollback(Settings::Delete),
         ["rollback", "--ask"] if yes => rollback(Settings::Ask), // "Installed apps" of Windows

@@ -3,7 +3,7 @@ use super::copy::{Copied, CopyError, copy_now};
 use super::walk::{JobError, JobProduct, spawn};
 use crate::exact as fs;
 use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicU8, AtomicU32, Ordering::Relaxed}}};
-use winrust_common::{t};
+use winrust_common::{t, tf};
 use crate::in_use;
 use crate::undo::UndoAction;
 
@@ -416,6 +416,91 @@ pub fn copy(h: isize, from: Vec<PathBuf>, to: PathBuf, cut: Option<u32>) -> Opti
     let then_delete = cut.is_some();
     let what = if then_delete { t!("Перемещение", "Moving", ar: "جارٍ النقل", ja: "移動中", pt: "Movendo", zh: "正在移动", es: "Moviendo", de: "Verschieben", fr: "Déplacement", tr: "Taşınıyor", tw: "正在移動", uk: "Переміщення", pl: "Przenoszenie") } else { t!("Копирование", "Copying", ar: "جارٍ النسخ", ja: "コピー中", pt: "Copiando", zh: "正在复制", es: "Copiando", de: "Kopieren", fr: "Copie", tr: "Kopyalanıyor", tw: "正在複製", uk: "Копіювання", pl: "Kopiowanie") }.to_string();
     spawn(h, what, move |p| copy_product(copy_now(&from, &to, then_delete, p), cut))
+}
+
+/// Moves `from` into `to` on the same volume using atomic metadata renames (`MoveFileExW`) so normal moves
+/// complete in <1ms silently (no progress flash) while locked files or folders (including directory CWD locks)
+/// open our process-identifying dialog (process name + PID + Switch/Close/Retry/Skip) instead of Windows'
+/// generic "in use by another program" box. Genuine UAC/ACL errors fall back to `sh::move_as`.
+pub fn move_same_volume(h: isize, from: Vec<PathBuf>, to: PathBuf, cut: Option<u32>) -> Option<u64> {
+    let what = t!("Перемещение", "Moving", ar: "جارٍ النقل", ja: "移動中", pt: "Movendo", zh: "正在移动", es: "Moviendo", de: "Verschieben", fr: "Déplacement", tr: "Taşınıyor", tw: "正在移動", uk: "Переміщення", pl: "Przenoszenie").to_string();
+    spawn(h, what, move |p| {
+        foreground_io();
+        let to_c = fs::canonicalize(&to).map_err(|e| JobError { message: format!("{}: {e}", to.display()), invalidate_undo: false })?;
+        for src in &from {
+            let src_c = fs::canonicalize(src).map_err(|e| JobError { message: format!("{}: {e}", src.display()), invalidate_undo: false })?;
+            if super::walk::path_inside(&to_c, &src_c) {
+                return Err(JobError {
+                    message: tf!("Нельзя переместить {} в себя или свою подпапку", "Cannot move {} into itself or its subfolder", ar: "لا يمكن نقل {} إلى نفسه أو إلى مجلده الفرعي", ja: "{} を自身またはサブフォルダーに移動できません", pt: "Não é possível mover {} para dentro de si mesmo ou de uma subpasta", zh: "无法将 {} 移动到其自身或其子文件夹中", es: "No se puede mover {} dentro de sí mismo o de una subcarpeta", de: "{} kann nicht in sich selbst oder einen Unterordner verschoben werden", fr: "Impossible de déplacer {} dans lui-même ou un sous-dossier", tr: "{} kendisinin veya alt klasörünün içine taşınamaz", tw: "無法將 {} 移動至其自身或其子資料夾中", uk: "Не можна перемістити {} до себе або у свою підтеку", pl: "Nie można przenieść {} do niego samego ani do jego podfolderu", src.display()),
+                    invalidate_undo: false,
+                });
+            }
+        }
+        p.total_files.store(from.len() as u64, Relaxed);
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        let mut skipped_any = false;
+        let mut _com_guard = None;
+        for src in &from {
+            if !p.wait() {
+                break;
+            }
+            p.set_current(src);
+            let Some(name) = src.file_name() else {
+                errors.push(format!("{}: no name", src.display()));
+                continue;
+            };
+            let dst = to.join(name);
+            if crate::pins::same_path(src, &dst) {
+                p.files.fetch_add(1, Relaxed);
+                continue;
+            }
+            match p.run_item(src, || crate::recycle::move_no_replace(src, &dst)) {
+                Ok(true) => {
+                    moved.push((src.clone(), dst));
+                    p.files.fetch_add(1, Relaxed);
+                }
+                Ok(false) => {
+                    skipped_any = true;
+                    p.total_files.fetch_sub(1, Relaxed);
+                }
+                Err(e) if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32) => {
+                    // Not locked by any process (run_item already checked locked_for_path): likely UAC/ACL protected.
+                    // Fall back to Shell IFileOperation so Windows can offer elevation if needed.
+                    _com_guard.get_or_insert_with(|| unsafe { crate::actions::ComGuard::init_sta() });
+                    match crate::sh::move_as(h as _, src, &dst) {
+                        crate::sh::Outcome::Done => {
+                            moved.push((src.clone(), dst));
+                            p.files.fetch_add(1, Relaxed);
+                        }
+                        crate::sh::Outcome::Cancelled => {
+                            p.cancel.store(true, Relaxed);
+                            break;
+                        }
+                        crate::sh::Outcome::Failed(msg) => errors.push(format!("{}: {msg}", src.display())),
+                    }
+                }
+                Err(e) => errors.push(format!("{}: {e}", src.display())),
+            }
+        }
+        if !errors.is_empty() {
+            let msg = errors[..errors.len().min(5)].join("\n");
+            if !moved.is_empty() {
+                return Ok(JobProduct::Partial(UndoAction::Move(moved), msg, false));
+            }
+            return Err(JobError { message: msg, invalidate_undo: false });
+        }
+        if moved.is_empty() {
+            return Ok(JobProduct::None);
+        }
+        if p.cancelled() || skipped_any {
+            return Ok(JobProduct::Undo(UndoAction::Move(moved)));
+        }
+        Ok(match cut {
+            Some(seq) => JobProduct::Moved(UndoAction::Move(moved), seq),
+            None => JobProduct::Undo(UndoAction::Move(moved)),
+        })
+    })
 }
 
 #[cfg(test)]

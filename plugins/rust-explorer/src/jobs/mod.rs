@@ -73,6 +73,7 @@ pub struct Progress {
     cancel: AtomicBool, // the dialog's Cancel button / Esc: every job stops at its next step
     pause: AtomicBool, // the dialog's Pause button: workers wait at the next step
     done: AtomicBool, // set when this job completes so its status ticker exits
+    pub(super) interactive: AtomicBool, // true when a live RxProgress dialog is attached via begin()
     conflicts: Conflicts,
     started: Instant,
     paused_at_ms: AtomicU64, // when the pause began (milliseconds since `started`; 0 = running)
@@ -81,13 +82,13 @@ pub struct Progress {
 }
 
 impl Progress {
-    fn new(what: String) -> Arc<Progress> {
+    pub(crate) fn new(what: String) -> Arc<Progress> {
         Arc::new(Progress {
             id: NEXT_ID.fetch_add(1, Relaxed),
             what, mode: Mutex::new(String::new()), current: Mutex::new(String::new()),
             files: 0.into(), total_files: 0.into(),
             bytes: 0.into(), total_bytes: 0.into(),
-            cancel: false.into(), pause: false.into(), done: false.into(), conflicts: Conflicts::default(),
+            cancel: false.into(), pause: false.into(), done: false.into(), interactive: false.into(), conflicts: Conflicts::default(),
             started: Instant::now(), paused_at_ms: 0.into(), paused_total_ms: 0.into(),
             speed_meter: Mutex::new(SpeedMeter::default()),
         })
@@ -127,13 +128,13 @@ impl Progress {
         }
     }
 
-    // false means the item was skipped or the job was cancelled. Other I/O errors
-    // (especially access denied) stay on their original error path.
+    // false means the item was skipped or the job was cancelled. Real permission errors
+    // (with no locking process) stay on their original error path.
     fn run_item(&self, path: &Path, mut run: impl FnMut() -> std::io::Result<()>) -> std::io::Result<bool> {
         loop {
             match run() {
                 Ok(()) => return Ok(true),
-                Err(e) if e.raw_os_error().is_some_and(in_use::locked) => {
+                Err(e) if e.raw_os_error().is_some_and(|c| in_use::locked_for_path(c, path)) => {
                     if !self.conflicts.retry(path, &self.cancel) || !self.wait() { return Ok(false); }
                 }
                 Err(e) => return Err(e),
@@ -379,7 +380,7 @@ pub(crate) use delete::{delete_permanent_modal, recycle_modal, undo_copies};
 use delete::{recycle_with};
 #[cfg(test)]
 use under::Under;
-pub use volume::{copy};
+pub use volume::{copy, move_same_volume};
 pub(crate) use volume::{clear_seek_cache, drive_slot, seek_penalty, long_path};
 #[cfg(test)]
 use volume::{BIG, SEEK_CACHE, copy_file, copy_product};

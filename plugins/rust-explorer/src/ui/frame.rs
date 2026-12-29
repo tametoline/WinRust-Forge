@@ -142,6 +142,9 @@ pub unsafe fn restyle(h: HWND) {
         invalidate_heading_cache();
         crate::dual::restyle_partner(edit);
         crate::columns::restyle();
+        crate::filter::restyle();
+        crate::history::restyle();
+        crate::palette::restyle();
     }
     for f in [a, b].into_iter().filter(|&f| f != 0) {
         DeleteObject(f as HGDIOBJ);

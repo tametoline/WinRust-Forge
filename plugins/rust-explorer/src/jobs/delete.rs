@@ -77,6 +77,7 @@ pub fn delete(h: isize, from: Vec<PathBuf>) -> bool {
         if !errors.is_empty() {
             return Err(JobError { message: tf!("Не удалено: {}", "Could not delete: {}", ar: "تعذر الحذف: {}", ja: "削除できませんでした: {}", pt: "Não foi possível excluir: {}", zh: "无法删除：{}", es: "No se pudo eliminar: {}", de: "Konnte nicht gelöscht werden: {}", fr: "Impossible de supprimer : {}", tr: "Silinemedi: {}", tw: "無法刪除：{}", uk: "Не видалено: {}", pl: "Nie udało się usunąć: {}", errors[..errors.len().min(5)].join("\n")), invalidate_undo: true });
         }
+        crate::history::record_permanent_delete(&from);
         Ok(JobProduct::Invalidate)
     }).is_some()
 }
@@ -186,6 +187,10 @@ pub fn delete_permanent(h: isize, from: Vec<PathBuf>) -> bool {
         foreground_io();
         let r = permanent_queue(h, &from, pidls, p);
         let changed = !r.deleted.is_empty() || matches!(r.outcome, crate::sh::Outcome::Done);
+        if changed {
+            let removed = if !r.deleted.is_empty() { &r.deleted } else { &from };
+            crate::history::record_permanent_delete(removed);
+        }
         match r.outcome {
             crate::sh::Outcome::Failed(message) => Err(JobError { message, invalidate_undo: changed }),
             _ if changed => Ok(JobProduct::Invalidate),

@@ -266,7 +266,7 @@ pub(super) fn save_nav_w(w: i32) {
 pub(super) fn parse_sort(s: &str) -> Option<(usize, bool)> {
     let (c, a) = s.trim().split_once(' ')?;
     let c: usize = c.parse().ok()?;
-    (c <= 3).then_some((c, a == "1"))
+    (c <= 4).then_some((c, a == "1"))
 }
 
 /// Offsets a new normal window rectangle so opening a second Explorer window cascades visibly instead of

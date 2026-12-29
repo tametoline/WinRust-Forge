@@ -76,6 +76,8 @@ pub(crate) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
     if sh::can_paste() { menu::item(m, 3, "\u{E77F}", paste_lbl, false); }
     // Explorer's "Paste shortcut": a .lnk to each copied file or folder, right under Paste
     if sh::can_paste_link() && !in_zip() { menu::item(m, 48, "\u{E71B}", paste_shortcut_label(), false); }
+    // NTFS "Paste junction link": right below "Paste shortcut" when clipboard holds local folder(s)
+    if !in_zip() && junction::can_paste_junctions(&dir) { menu::item(m, 70, "\u{E71B}", junction::paste_junction_label(), false); }
     super::undo::menu::append(m);
     if console_dir(&cur_dir()) {
         let term = CreatePopupMenu();
@@ -98,6 +100,9 @@ pub(crate) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
             (3, "\u{E9D9}", t!("По размеру", "Size", ar: "الحجم", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", uk: "За розміром", pl: "Rozmiar")),
         ];
         for (c, glyph, lbl) in cols { menu::item(sort, 20 + c, glyph, lbl, col == c); }
+        if marks::on() {
+            menu::item(sort, 20 + marks::SORT_COL_MARK, "\u{E7C1}", marks::sort_label(), col == marks::SORT_COL_MARK);
+        }
         menu::sep(sort);
         menu::item(sort, 30, "\u{E74A}", t!("По возрастанию", "Ascending", ar: "تصاعدي", ja: "昇順", pt: "Crescente", zh: "升序", es: "Ascendente", de: "Aufsteigend", fr: "Croissant", tr: "Artan", tw: "遞增", uk: "За зростанням", pl: "Rosnąco"), asc);
         menu::item(sort, 31, "\u{E74B}", t!("По убыванию", "Descending", ar: "تنازلي", ja: "降順", pt: "Decrescente", zh: "降序", es: "Descendente", de: "Absteigend", fr: "Décroissant", tr: "Azalan", tw: "遞減", uk: "За спаданням", pl: "Malejąco"), !asc);
@@ -238,7 +243,7 @@ pub(crate) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         33 | 34 => return open_admin(h, &dir, id == 34),
         35 => return winrust_common::settings::open("ms-settings:display"),
         36 => return winrust_common::settings::open("ms-settings:personalization"),
-        20..=23 | 30 | 31 if !desk() && ui::searching() => { // the hits in place: a reload would close the search
+        20..=24 | 30 | 31 if !desk() && ui::searching() => { // the hits in place: a reload would close the search
             let (col, asc) = if id < 30 {
                 folders::pick_sort_col(SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed), id as usize - 20)
             } else {
@@ -249,7 +254,7 @@ pub(crate) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
             };
             return sort_column(h, ST.with_borrow(|st| st.list), col, asc);
         }
-        20..=23 | 30 | 31 if !desk() && columns::is_visible() => {
+        20..=24 | 30 | 31 if !desk() && columns::is_visible() => {
             let (col, asc) = if id < 30 {
                 folders::pick_sort_col(SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed), id as usize - 20)
             } else {
@@ -261,7 +266,7 @@ pub(crate) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
             columns::sort_active_column(h, col, asc);
             return;
         }
-        20..=23 => {
+        20..=24 => {
             let (col, asc) = folders::pick_sort_col(SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed), id as usize - 20);
             SORT_COL.store(col, Relaxed);
             SORT_ASC.store(asc, Relaxed);
@@ -302,6 +307,12 @@ pub(crate) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         3 => return paste_here(h, &dir),
         48 => {
             let made = paste_shortcuts(h, &dir);
+            reload(h);
+            if !desk() && !made.is_empty() { select_paths(&made); }
+            return;
+        }
+        70 => {
+            let made = paste_junctions(h, &dir);
             reload(h);
             if !desk() && !made.is_empty() { select_paths(&made); }
             return;
@@ -361,7 +372,7 @@ mod tests {
     fn bg_menu_ids_are_disjoint_from_viewmode_and_ownstyle() {
         let bg_ids: &[usize] = &[
             1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
-            20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 36, 40, 41, 42, 43, 44,
+            20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 35, 36, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 57, 58, 60, 61, 62, 63, 64, 65, 66, 90, 91,
         ];
         for &id in bg_ids {

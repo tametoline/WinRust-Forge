@@ -22,6 +22,11 @@ pub(super) fn load_read(
     load_with(h, dir, Some((seen, sort, rows, desktop_ini)));
 }
 
+/// Applies an in-memory filtered subset of the current folder's rows without overwriting `filter`'s full cache.
+pub(crate) fn apply_filtered_rows(h: HWND, dir: PathBuf, rows: Vec<Row>) {
+    load_rows_inner(h, dir, SEEN_CHANGE.get(), rows, false, true);
+}
+
 /// Another view of the folder or the search results on screen: the rows are laid out anew, the disk is not read.
 pub(crate) fn relist(h: HWND) {
     if ui::searching() { return relist_hits(h); }
@@ -35,8 +40,8 @@ pub(crate) fn relist(h: HWND) {
         if r.thumb == -1 { r.thumb = -2; } // in-flight asks belonged to old indices; completed slots (>= 0) survive same-list relists
         r.icon = r.icon.max(-1);
     }
-    sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed), group_by(&dir)); // the folded ones too
-    load_rows(h, dir, SEEN_CHANGE.get(), rows, false);
+    sort_rows_in(&mut rows, Some(&dir), SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed), group_by(&dir)); // the folded ones too
+    load_rows_inner(h, dir, SEEN_CHANGE.get(), rows, false, filter::is_active());
 }
 
 thread_local! {
@@ -79,7 +84,7 @@ fn load_with(h: HWND, dir: PathBuf, ready: Option<Ready>) {
     let rows = match ready {
         Some((_, sort, mut rows, _)) => {
             let now = (SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
-            if now != sort && !is_home(&dir) { sort_rows(&mut rows, now.0, now.1, group_by(&dir)); } // a header was clicked meanwhile
+            if now != sort && !is_home(&dir) { sort_rows_in(&mut rows, Some(&dir), now.0, now.1, group_by(&dir)); } // a header was clicked meanwhile
             Some(rows)
         }
         None => rows_of(&dir),
@@ -150,7 +155,11 @@ fn show(
     load_rows(h, dir, seen, rows, quiet);
 }
 
-pub(super) fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, mut rows: Vec<Row>, network_refresh: bool) {
+pub(super) fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, rows: Vec<Row>, network_refresh: bool) {
+    load_rows_inner(h, dir, seen, rows, network_refresh, false);
+}
+
+fn load_rows_inner(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, mut rows: Vec<Row>, network_refresh: bool, from_filter: bool) {
     super::reader::loaded();
     if !network_refresh {
         super::reader::clear_pending_on_show(h);
@@ -160,6 +169,17 @@ pub(super) fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTim
     sync_group_state(); // the icon list's own folds are about to be rebuilt or hidden
     let (same, thumbs, prev_collapsed, old_active) = ST.with_borrow(|st| (st.dir == dir, st.thumbs, st.collapsed.clone(), st.list));
     if !same { navigate::zoom::cancel_pending(h); }
+    if !desk() && !from_filter && !dual::is_temp_swapped() {
+        if !same {
+            filter::on_dir_changed(h, &dir);
+        }
+        if filter::can_filter_dir(&dir) {
+            filter::set_full_rows(&dir, &rows);
+            if filter::is_active() {
+                filter::apply_in_place(&dir, &mut rows);
+            }
+        }
+    }
     let collapsed = if same { prev_collapsed } else { Default::default() };
     let home_page = is_home(&dir);
     let pc_page = this_pc(&dir);
@@ -234,7 +254,7 @@ pub(super) fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTim
                 columns::sync_to_dir(h, &dir, &col_rows);
                 let col_w = columns::window();
                 let cur_focus = GetFocus();
-                if !col_w.is_null() && cur_focus != edit && (!was_cols || cur_focus == old_active || cur_focus == main_list || cur_focus == glist || cur_focus == h) {
+                if !col_w.is_null() && cur_focus != edit && !filter::is_edit_focused() && (!was_cols || cur_focus == old_active || cur_focus == main_list || cur_focus == glist || cur_focus == h) {
                     SetFocus(col_w);
                 }
             } else if !dual::is_temp_swapped() {
@@ -243,6 +263,9 @@ pub(super) fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTim
                 if grouped_icons { ShowWindow(main_list, SW_HIDE); ShowWindow(glist, SW_SHOW); }
                 else { ShowWindow(glist, SW_HIDE); ShowWindow(main_list, SW_SHOW); }
                 if (old_active != list && GetFocus() == old_active) || (was_cols && GetFocus() == columns::window()) { SetFocus(list); }
+            }
+            if !dual::is_temp_swapped() {
+                filter::sync_visibility(h);
             }
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(h, &mut cr);
@@ -288,7 +311,7 @@ pub(super) fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTim
         select_row(&child);
     }
     if !desk() {
-        if !network_refresh {
+        if !network_refresh && !from_filter {
             maybe_auto_calc_folder_sizes(h, &dir);
             if pc_page && !same {
                 ui::request_all_drives_async(h, true);

@@ -78,6 +78,18 @@ pub(super) fn vscroll_thumb_rect(col: &Column, col_r: i32, top_y: i32, bottom_y:
     })
 }
 
+pub(super) fn row_rect_at(col: &Column, col_l: i32, col_r: i32, hdr_h: i32, content_h: i32, rh: i32, ri: usize) -> RECT {
+    let has_vscroll = vscroll_thumb_rect(col, col_r, hdr_h, content_h).is_some();
+    let right_pad = if has_vscroll { ui::sc(VSCROLL_W_DIP + 6) } else { ui::sc(6) };
+    let ry = hdr_h + ui::sc(4) + ri as i32 * rh - col.scroll_y;
+    RECT {
+        left: col_l + ui::sc(5),
+        top: ry + ui::sc(1),
+        right: col_r - right_pad,
+        bottom: ry + rh - ui::sc(1),
+    }
+}
+
 pub(super) unsafe fn paint(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -213,12 +225,21 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 ui::text(mem, err, tr, p.dim, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
             } else if col.rows.is_empty() {
                 SelectObject(mem, f_small);
-                let msg = t!(
-                    "Эта папка пуста", "This folder is empty",
-                    ja: "このフォルダーは空です", zh: "此文件夹为空", ko: "이 폴더는 비어 있습니다",
-                    de: "Dieser Ordner ist leer", fr: "Ce dossier est vide", es: "Esta carpeta está vacía", pt: "Esta pasta está vazia",
-                    tw: "此資料夾是空的", tr: "Bu klasör boş", ar: "هذا المجلد فارغ", uk: "Ця тека порожня", pl: "Ten folder jest pusty"
-                );
+                let msg = if is_active && filter::is_active() {
+                    t!(
+                        "Нет элементов, соответствующих фильтру", "No items match the filter",
+                        ja: "フィルターに一致する項目はありません", zh: "没有符合筛选条件的项目", ko: "필터와 일치하는 항목이 없습니다",
+                        de: "Keine Elemente entsprechen dem Filter", fr: "Aucun élément ne correspond au filtre", es: "No hay elementos que coincidan con el filtro", pt: "Nenhum item corresponde ao filtro",
+                        tw: "沒有符合篩選條件的項目", tr: "Filtreyle eşleşen öğe yok", ar: "لا توجد عناصر تطابق التصفية", uk: "Немає елементів, що відповідають фільтру", pl: "Brak elementów pasujących do filtra"
+                    )
+                } else {
+                    t!(
+                        "Эта папка пуста", "This folder is empty",
+                        ja: "このフォルダーは空です", zh: "此文件夹为空", ko: "이 폴더는 비어 있습니다",
+                        de: "Dieser Ordner ist leer", fr: "Ce dossier est vide", es: "Esta carpeta está vacía", pt: "Esta pasta está vazia",
+                        tw: "此資料夾是空的", tr: "Bu klasör boş", ar: "هذا المجلد فارغ", uk: "Ця тека порожня", pl: "Ten folder jest pusty"
+                    )
+                };
                 let tr = RECT { left: col_l + ui::sc(12), top: hdr_h + ui::sc(14), right: col_r - ui::sc(12), bottom: hdr_h + ui::sc(40) };
                 ui::text(mem, msg, tr, p.dim, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             } else {
@@ -248,31 +269,33 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                     let is_drop = st.drop_lit == Some(DropLit::Row(ci, ri));
                     let is_hover = st.hover == Some((ci, ri));
 
-                    let text_col = if is_drop {
+                    let (row_bg, text_col) = if is_drop {
                         ui::fill(mem, row_rect, drop_bg, ui::sc(4));
-                        p.text
+                        (drop_bg, p.text)
                     } else if is_sel {
                         let fill_c = if focused { sel_bg } else { mix(sel_bg, trail_c, 0.42) };
                         ui::fill(mem, row_rect, fill_c, ui::sc(4));
-                        if focused { sel_fg } else { p.text }
+                        (fill_c, if focused { sel_fg } else { p.text })
                     } else if is_trail {
                         ui::fill(mem, row_rect, trail_c, ui::sc(4));
-                        p.text
+                        (trail_c, p.text)
                     } else if is_hover {
                         ui::fill(mem, row_rect, hover_c, ui::sc(4));
-                        p.text
+                        (hover_c, p.text)
                     } else {
                         if zebra_on && ri % 2 == 1 {
                             ui::fill(mem, row_rect, zebra_c, ui::sc(3));
+                            (zebra_c, p.text)
+                        } else {
+                            (bg, p.text)
                         }
-                        p.text
                     };
 
                     let full_path = crate::exact::row_path(&col.dir, &r.name);
                     let cut = clipcue::state(&full_path) == clipcue::CUT;
 
-                    // System 16x16 shell icon
-                    let icon_x = row_rect.left + ui::sc(6);
+                    // System 16x16 shell icon (leaves a clean top-left lane when blue diamond markers are enabled)
+                    let icon_x = row_rect.left + ui::sc(if marks::on() { 14 } else { 6 });
                     let icon_y = ry + (rh - icon_px) / 2;
                     let icon_idx = wnd::icon_for(hwnd, &full_path, &r.name, r.dir);
                     if small_il != 0 && icon_idx >= 0 {
@@ -290,10 +313,19 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                             flags,
                         );
                     }
+                    let mut drew_badge = false;
                     if is_gd_dir {
                         let gd = gdrive::state_soon(main, &col.dir, ri, &full_path, r.dir);
                         if gd.has_badge() {
                             gdrive::icons::draw_overlay(mem, icon_x, icon_y, icon_px, gd);
+                            drew_badge = true;
+                        }
+                    }
+                    if !drew_badge {
+                        if r.dir && junction::is_junction_row(Some(&col.dir), &r.name, r.time) {
+                            desk_arrow::draw_junction_overlay(mem, icon_x, icon_y, icon_px);
+                        } else if !r.dir && desk_arrow::is_shortcut_name(&r.name) {
+                            desk_arrow::draw_overlay(mem, icon_x, icon_y, icon_px);
                         }
                     }
 
@@ -332,6 +364,16 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                     SelectObject(mem, if is_sel || is_trail { f_bold } else { f_text });
                     let fg = if cut && !is_sel { mix(text_col, bg, 0.45) } else { text_col };
                     ui::text(mem, &label, text_rect, fg, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                    // Top-right blue diamond quick-marker (strictly smaller than circular color label dot)
+                    if marks::on() && !r.hdr && !is_special_row(&r.name) {
+                        let marked = marks::is_marked(&full_path);
+                        let over_mark = st.hover_mark == Some((ci, ri));
+                        if marked || is_hover || over_mark {
+                            let geom = marks::column_mark_geometry(row_rect);
+                            marks::draw_diamond(mem, geom.cx, geom.cy, geom.radius, marked, over_mark, row_bg);
+                        }
+                    }
                 }
 
                 // Vertical scrollbar thumb

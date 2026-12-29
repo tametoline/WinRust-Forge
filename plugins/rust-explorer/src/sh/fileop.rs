@@ -320,9 +320,15 @@ fn delete_shell_item(h: *mut c_void, from: &PathBuf, flags: FILEOPERATION_FLAGS,
         let result = run();
         let Deleted { deleted, new_paths, failure } = std::mem::take(&mut *items.lock().unwrap_or_else(|e| e.into_inner()));
         let (outcome, locked) = match (failure, result) {
-            (Some((hr, path)), _) if crate::in_use::locked(hr.0) => (failed(Error::from_hresult(hr)), Some(path.unwrap_or_else(|| from.clone()))),
-            (_, Err(e)) if crate::in_use::locked(e.code().0) => (failed(e), Some(from.clone())),
-            (Some((hr, _)), _) => (failed(Error::from_hresult(hr)), None),
+            (Some((hr, path)), _) => {
+                let target = path.unwrap_or_else(|| from.clone());
+                if crate::in_use::locked_for_path(hr.0, &target) {
+                    (failed(Error::from_hresult(hr)), Some(target))
+                } else {
+                    (failed(Error::from_hresult(hr)), None)
+                }
+            }
+            (_, Err(e)) if crate::in_use::locked_for_path(e.code().0, from) => (failed(e), Some(from.clone())),
             (_, Err(e)) => (failed(e), None),
             (_, Ok(fo)) => (finish(&fo, Ok(())), None),
         };

@@ -642,6 +642,10 @@ pub(crate) unsafe fn activate_partner(h: HWND) -> bool {
     if already_swapped {
         return false;
     }
+    if filter::is_active() {
+        filter::clear_and_restore(h, false);
+    }
+    let prev_fb_h = filter::bar_height();
     let old_list = ST.with_borrow(|st| st.list);
     if !swap_st_and_partner() {
         return false;
@@ -649,6 +653,11 @@ pub(crate) unsafe fn activate_partner(h: HWND) -> bool {
     let (thumbs, dir, rows, main_list, glist, grouped_icons) = ST.with_borrow(|st| {
         (st.thumbs, st.dir.clone(), st.rows.clone(), st.main_list, st.glist, st.grouped_icons)
     });
+    filter::on_dir_changed(h, &dir);
+    if filter::can_filter_dir(&dir) {
+        filter::set_full_rows(&dir, &rows);
+    }
+    filter::sync_visibility(h);
     let col_mode = thumbs && viewmode::columns() && columns::eligible(&dir);
     let was_cols = columns::is_visible();
     if col_mode {
@@ -667,6 +676,8 @@ pub(crate) unsafe fn activate_partner(h: HWND) -> bool {
             if !main_list.is_null() { ShowWindow(main_list, SW_SHOW); }
         }
         show_partner_widgets();
+        relayout_main(h);
+    } else if filter::bar_height() != prev_fb_h {
         relayout_main(h);
     }
     sync_live_thumb_px();

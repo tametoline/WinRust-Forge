@@ -29,7 +29,7 @@ mod handlers;
 use handlers::*;
 mod zipx; // our own ZIP engine (deflate, inflate, container)
 mod jobs; // our own copier, ZIP packer, ZIP/7z unpacker (background, progress in the status line)
-mod in_use; mod exact; // exact: files whose name an ordinary path cannot say
+mod in_use; mod exact; mod junction; // exact: files whose name an ordinary path cannot say; junction: NTFS directory junctions
 mod progress; // the Windows 11 style file-operation dialog: percentage, speed, remaining time, Pause / Resume and Cancel
 mod shellwin; // registers the window as a shell window: "Show in folder" from other apps selects the file
 mod classic; // the desktop hands Explorer's own folder windows (explorer.exe /select) over to us (#342)
@@ -42,7 +42,7 @@ mod copy_conflicts;
 mod task_dialog; mod checksum; // "SHA-256 checksum" of a file, compared with the one on the clipboard
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
-mod pins; mod jump_list; mod labels; mod start_pins; // jump_list: the pins in the taskbar's menu (#3238); labels: colour labels of folders, the "Favorites" of the left pane (#2191); start_pins: WinRust Start pins shared with topbar
+mod pins; mod jump_list; mod labels; mod marks; mod start_pins; // jump_list: the pins in the taskbar's menu (#3238); labels: colour labels of folders, the "Favorites" of the left pane (#2191); marks: top-right blue diamond quick-markers; start_pins: WinRust Start pins shared with topbar
 mod explorer_pins; // Windows Explorer's pinned Quick access folders, imported on first run (#1109)
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
 mod desk_arrow; mod desk_icons; // high-DPI shell icons (SHIL_EXTRALARGE / SHIL_JUMBO) and drag ghost bitmaps; also the shortcut arrow
@@ -66,6 +66,9 @@ use home::{HOME, home_label, is_home, is_home_address};
 mod rowicons; mod thumbicons; // the icons of the file list and thumbnail placeholders, read in the background
 mod gdrive; // Google Drive (DriveFS) streaming/offline overlay icons and quick-menu toggle
 mod details; // the details pane on the right of the list (icon, name, type / size / location / date, Properties)
+mod filter; // instant 0ms in-folder filter bar (text + ◆ Marked / Media / Folder chips)
+mod history; // persistent file operation history timeline with selective single-entry revert
+mod palette; // Ctrl+K Quick Jump Command Palette (tabs, favorites, frequent folders, actions)
 mod finding;
 mod edits;
 mod clipboard_file;
@@ -165,6 +168,9 @@ fn main() {
         RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(ui::proc), hInstance: inst, lpszClassName: w("RxChrome").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ui::nav_proc), hInstance: inst, lpszClassName: w("RxNav").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(details::proc), hInstance: inst, lpszClassName: w("RxDetails").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(filter::proc), hInstance: inst, lpszClassName: w("RxFilterBar").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
+        RegisterClassW(&WNDCLASSW { style: CS_DROPSHADOW, lpfnWndProc: Some(history::proc), hInstance: inst, lpszClassName: w("RxHistory").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
+        RegisterClassW(&WNDCLASSW { style: CS_DROPSHADOW, lpfnWndProc: Some(palette::proc), hInstance: inst, lpszClassName: w("RxPalette").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         dual::register_classes(inst);
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: cls.as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), hIcon: LoadIconW(inst, 1 as _), hbrBackground: bg, ..std::mem::zeroed() });
         let browser = if desktop {
@@ -228,6 +234,16 @@ fn main() {
                     if msg.lParam & (1 << 30) == 0 { tab_reopen(browser); }
                     continue;
                 }
+                // Ctrl+K: Quick Jump Command Palette (tabs, favorites, frequent folders, commands)
+                if mods == winrust_common::shortcuts::MOD_CONTROL && msg.wParam == 0x4B {
+                    if msg.lParam & (1 << 30) == 0 { palette::toggle(browser); }
+                    continue;
+                }
+                // Ctrl+Shift+F: Focus (or enable) the instant in-folder filter bar
+                if mods == (winrust_common::shortcuts::MOD_CONTROL | winrust_common::shortcuts::MOD_SHIFT) && msg.wParam == 0x46 {
+                    if msg.lParam & (1 << 30) == 0 { filter::focus_or_enable(browser); }
+                    continue;
+                }
             }
             // F11 (configurable): the whole screen and back, as in Explorer (#779)
             if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
@@ -254,8 +270,13 @@ fn main() {
                     continue;
                 }
             }
-            if matches!(msg.message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) && columns::handle_wheel(&msg) { continue; }
-            if matches!(msg.message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) && folder_wheel(&msg) { continue; }
+            if matches!(msg.message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL)
+                && !(history::enabled() && msg.hwnd == history::window())
+                && !(palette::is_open() && palette::owns_hwnd(msg.hwnd))
+            {
+                if columns::handle_wheel(&msg) { continue; }
+                if folder_wheel(&msg) { continue; }
+            }
             if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
                 let mods = winrust_common::shortcuts::current_mods();
                 let is_undo = winrust_common::shortcuts::get(winrust_common::shortcuts::Action::ExplorerUndo).matches(mods, msg.wParam as u32);

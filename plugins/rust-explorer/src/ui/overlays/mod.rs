@@ -138,7 +138,7 @@ pub(crate) unsafe fn clip_rect(dc: HDC, cr: RECT) -> RECT {
 
 /// The square of item `i`'s picture in the icon views, while a part of it shows inside `cr`.
 /// The grouped view puts transparent rows above it.
-pub(super) unsafe fn picture(list: HWND, i: usize, cr: RECT) -> Option<RECT> {
+pub(crate) unsafe fn picture(list: HWND, i: usize, cr: RECT) -> Option<RECT> {
     let mut r = RECT { left: LVIR_ICON as i32, ..std::mem::zeroed() };
     if SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize) == 0 { return None; }
     if r.bottom <= cr.top || r.right <= cr.left || r.top >= cr.bottom || r.left >= cr.right { return None; }
@@ -244,14 +244,15 @@ pub(crate) unsafe fn draw_link_arrows_for(list: HWND, dc: HDC, cr: RECT, clip: R
             let r = st.rows.get(i)?;
             if r.hdr { return None; }
             let link = crate::desk_arrow::is_shortcut_name(&r.name);
-            let need_path = dir_is_gdrive || (link && any_clip);
+            let junction = !link && r.dir && crate::junction::is_junction_row(Some(&st.dir), &r.name, r.time);
+            let need_path = dir_is_gdrive || ((link || junction) && any_clip);
             let path = need_path.then(|| crate::exact::row_path(&st.dir, &r.name));
-            if !link && !dir_is_gdrive { return None; }
+            if !link && !junction && !dir_is_gdrive { return None; }
             let cut = any_clip && path.as_deref().is_some_and(|p| clipcue::state(p) == clipcue::CUT);
             let gdrive_req = dir_is_gdrive.then(|| (path.unwrap(), r.dir));
-            Some((link, cut, gdrive_req))
+            Some((link, junction, cut, gdrive_req))
         }));
-        let Some((link, cut, gdrive_req)) = info else { continue };
+        let Some((link, junction, cut, gdrive_req)) = info else { continue };
         let gd_state = match gdrive_req {
             Some((path, is_dir)) if !is_search || crate::gdrive::is_gdrive_path(&path) => {
                 crate::gdrive::state_soon(hwnd, &dir, i, &path, is_dir)
@@ -259,18 +260,22 @@ pub(crate) unsafe fn draw_link_arrows_for(list: HWND, dc: HDC, cr: RECT, clip: R
             _ => crate::gdrive::GDriveState::Unknown,
         };
         let has_gd = gd_state.has_badge();
-        if !has_gd && !link { continue; }
+        if !has_gd && !link && !junction { continue; }
         let paint_at = |ox: i32, oy: i32, px: i32| {
             if cut {
                 draw_overlay_dimmed(dc, ox, oy, px, |mdc| {
                     if has_gd {
                         crate::gdrive::icons::draw_overlay(mdc, 0, 0, px, gd_state);
+                    } else if junction {
+                        crate::desk_arrow::draw_junction_overlay(mdc, 0, 0, px);
                     } else {
                         crate::desk_arrow::draw_overlay(mdc, 0, 0, px);
                     }
                 });
             } else if has_gd {
                 crate::gdrive::icons::draw_overlay(dc, ox, oy, px, gd_state);
+            } else if junction {
+                crate::desk_arrow::draw_junction_overlay(dc, ox, oy, px);
             } else {
                 crate::desk_arrow::draw_overlay(dc, ox, oy, px);
             }
@@ -316,6 +321,7 @@ pub(crate) unsafe fn icon_list_draw(cd: &NMLVCUSTOMDRAW) -> LRESULT {
             draw_link_arrows_for(list, cd.nmcd.hdc, cr, clip, false, &items);
             if !desk() && type_badges::on() { type_badges::draw_for(list, cd.nmcd.hdc, cr, clip, &items); }
             if !desk() { draw_label_dots_for(list, cd.nmcd.hdc, cr, clip, &items); }
+            if !desk() && crate::marks::on() { crate::marks::draw_icon_for_items(list, cd.nmcd.hdc, cr, clip, &items); }
             checks::draw_for(list, cd.nmcd.hdc, cr, clip, &items);
             if !desk() && SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) == 0 && crate::listing::loading() {
                 super::paint_loading_empty(cd.nmcd.hdc, cr);

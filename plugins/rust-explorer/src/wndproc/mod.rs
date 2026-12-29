@@ -14,6 +14,18 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
             return 0;
         }
         if !desk() && m != WM_NULL && m == folders::changed_msg() { if wp != h as usize && !ui::searching() && folders::changed_is(lp, &cur_dir()) { reload_kept(h); } return 0; }
+        if !desk() && m != WM_NULL && m == history::changed_msg() {
+            if wp != h as usize { history::reload_if_open(); }
+            return 0;
+        }
+        if !desk() && m != WM_NULL && m == marks::changed_msg() {
+            if wp != h as usize { marks::on_remote_change(h); }
+            return 0;
+        }
+        if !desk() && m != WM_NULL && m == filter::changed_msg() {
+            if wp != h as usize { filter::on_remote_change(h); }
+            return 0;
+        }
         if !desk() && m == WM_ACTIVATE {
             if (wp & 0xffff) != WA_INACTIVE as usize { ui::nav_refresh_pins(); } else { ui::dismiss_tip(); }
             let tab = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.tab));
@@ -314,6 +326,7 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
             wm::WM_ROWS => { listing::answered(h, wm::ROWS.take(wp)); 0 }
             wm::WM_DRIVES => { ui::apply_drive_update(h, wm::DRIVES_UPDATE.take(wp)); 0 }
             wm::WM_PARTNER_REFRESH => { dual::apply_partner_refresh(h, wm::PARTNER_REFRESH.take(wp)); 0 }
+            wm::WM_HISTORY_REVERT_DONE => { history::on_revert_done(h, wm::HISTORY_REVERT_DONE.take(wp)); 0 }
             WM_SELECT => { select_row(&wm::SELECT.take(wp)); 0 }
             WM_NET => {
                 let (request, p, result) = wm::NET.take(wp);
@@ -413,7 +426,7 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                 navigate::pinned_tabs::save_on_close();
                 if defer_job_close(h) { 0 } else { DefWindowProcW(h, m, wp, lp) }
             }
-            WM_DESTROY => { quicklook::close(); dual::cleanup(); fences::trace("chrome WM_DESTROY (main window destroyed -> quit)"); navigate::zoom::flush_zoom_save(h); ui::smooth_scroll::cancel_all(); wm::NETWORK_NAV.bump(); wm::LISTING.bump(); cancel_dir_sizes(); rowicons::clear_inbox(); gdrive::clear_inbox(); listing::pictures::clear_inbox(); listing::pictures::clear_caches(); thumbicons::clear_cache(); if !desk() { jump_list::clear_taskbar_relaunch(h); save_place(h); navigate::pinned_tabs::save_on_close(); } clipcue::leave(h); shellwin::revoke(); PostQuitMessage(0); 0 }
+            WM_DESTROY => { quicklook::close(); palette::close(); filter::close(); history::close(); dual::cleanup(); fences::trace("chrome WM_DESTROY (main window destroyed -> quit)"); navigate::zoom::flush_zoom_save(h); ui::smooth_scroll::cancel_all(); wm::NETWORK_NAV.bump(); wm::LISTING.bump(); cancel_dir_sizes(); rowicons::clear_inbox(); gdrive::clear_inbox(); listing::pictures::clear_inbox(); listing::pictures::clear_caches(); thumbicons::clear_cache(); if !desk() { jump_list::clear_taskbar_relaunch(h); save_place(h); navigate::pinned_tabs::save_on_close(); } clipcue::leave(h); shellwin::revoke(); PostQuitMessage(0); 0 }
             _ => DefWindowProcW(h, m, wp, lp),
         }
     }

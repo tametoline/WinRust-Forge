@@ -11,10 +11,96 @@ const SHELL_LINK_CLSID: [u8; 16] = [
 ];
 /// `SHELL_LINK_DATA_FLAGS::SLDF_RUNAS_USER` ("Run as administrator" in Shortcut → Advanced).
 pub(crate) const SLDF_RUNAS_USER: u32 = 0x0000_2000;
+/// MS-SHLLINK `ShellLinkHeader.FileAttributes`: `FILE_ATTRIBUTE_DIRECTORY`.
+const FILE_ATTR_DIRECTORY: u32 = 0x0000_0010;
+/// MS-SHLLINK `LinkFlags::HasLinkTargetIDList`.
+const LINK_FLAG_HAS_IDLIST: u32 = 0x0000_0001;
 
 /// True when `path` has the `.lnk` shortcut extension (ASCII case-insensitive).
 pub(crate) fn is_lnk(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+}
+
+/// True when `bytes` begins with a valid 76-byte MS-SHLLINK header whose target is a directory.
+/// Reads ONLY the `.lnk` bytes themselves (zero COM calls, zero target-drive access / HDD spin-up).
+pub(crate) fn has_dir_target_header(bytes: &[u8]) -> bool {
+    if bytes.len() < SHELL_LINK_HEADER_SIZE as usize { return false; }
+    let header_size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if header_size != SHELL_LINK_HEADER_SIZE || bytes[4..20] != SHELL_LINK_CLSID { return false; }
+    let file_attrs = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+    if file_attrs != 0 {
+        return file_attrs & FILE_ATTR_DIRECTORY != 0;
+    }
+    // Fallback for script-created shortcuts that left FileAttributes == 0: inspect the last SHITEMID in LinkTargetIDList.
+    let flags = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if flags & LINK_FLAG_HAS_IDLIST != 0 && bytes.len() >= 78 {
+        let list_len = u16::from_le_bytes([bytes[76], bytes[77]]) as usize;
+        let end = (78 + list_len).min(bytes.len());
+        let mut pos = 78usize;
+        let mut last_type: Option<u8> = None;
+        while pos + 2 <= end {
+            let item_sz = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            if item_sz < 3 || pos + item_sz > end { break; }
+            last_type = Some(bytes[pos + 2]);
+            pos += item_sz;
+        }
+        if let Some(t) = last_type {
+            // File-entry folder (0x31 ANSI / 0x35 Unicode), drive root (0x2F/0x23/0x25/0x29), network share (0x42/0x43/0xC3).
+            return matches!(t & 0x7F, 0x31 | 0x35 | 0x2F | 0x23 | 0x25 | 0x29 | 0x42 | 0x43);
+        }
+    }
+    false
+}
+
+/// True when `path` is a `.lnk` file whose MS-SHLLINK header indicates a directory target.
+pub(crate) fn link_is_dir(path: &Path) -> bool {
+    if !is_lnk(path) { return false; }
+    let Ok(mut file) = exact::File::open(path) else { return false };
+    let mut buf = [0u8; 512];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => break,
+        }
+    }
+    has_dir_target_header(&buf[..total])
+}
+
+/// Fast cached check used during folder sorting: returns `true` for `.lnk` rows pointing to a folder.
+/// Non-`.lnk` files return `false` immediately without allocating or locking; `.lnk` headers are cached by `(path, mtime)`.
+pub(crate) fn is_folder_shortcut_row(dir: Option<&Path>, name: &str, mtime: u64) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+    if name.len() < 5 || !name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".lnk") {
+        return false;
+    }
+    let p = Path::new(name);
+    let full = if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(d) = dir {
+        exact::row_path(d, name)
+    } else {
+        return false;
+    };
+    let key = full.to_string_lossy().to_lowercase();
+    static CACHE: OnceLock<RwLock<HashMap<String, (u64, bool)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(g) = cache.read()
+        && let Some(&(cached_t, is_dir)) = g.get(&key)
+        && cached_t == mtime
+    {
+        return is_dir;
+    }
+    let is_dir = link_is_dir(&full);
+    if let Ok(mut g) = cache.write() {
+        if g.len() >= 4096 {
+            g.clear();
+        }
+        g.insert(key, (mtime, is_dir));
+    }
+    is_dir
 }
 
 /// True when `bytes` begins with a valid 76-byte MS-SHLLINK header whose `LinkFlags` has `SLDF_RUNAS_USER` set.
@@ -292,6 +378,35 @@ mod tests {
         assert!(link_runas(&admin_lnk), "shortcut with IShellLinkDataList SLDF_RUNAS_USER must be detected");
         assert!(!link_runas(&normal_lnk), "normal shortcut must not be flagged as run-as-admin");
         assert!(!link_runas(&folder_lnk), "normal folder shortcut must not be flagged as run-as-admin");
+        assert!(link_is_dir(&folder_lnk), "folder shortcut must be detected as a directory shortcut without touching target");
+        assert!(!link_is_dir(&normal_lnk), "file shortcut must not be flagged as a directory shortcut");
+        assert!(!link_is_dir(&admin_lnk), "elevated file shortcut must not be flagged as a directory shortcut");
+        assert!(!link_is_dir(&plain_txt), "non-.lnk must not be flagged as a directory shortcut");
+        assert!(!link_is_dir(&corrupt_lnk), "malformed .lnk must return false");
+        assert!(!link_is_dir(&truncated_lnk), "truncated .lnk must return false");
+
+        // Sorting by Date modified descending places: Folders -> Folder shortcuts -> Images/Files.
+        let mk = |name: &str, is_dir: bool, time: u64| Row {
+            display_date: None,
+            name: name.into(),
+            dir: is_dir,
+            size: 100,
+            time,
+            icon: -1,
+            thumb: -2,
+            hdr: false,
+            grp: -1,
+        };
+        let mut rows = vec![
+            mk("newest_photo.png", false, 500),
+            mk("subdir", true, 100),
+            mk("folder.lnk", false, 200),
+            mk("normal.lnk", false, 450),
+            mk("older_photo.jpg", false, 300),
+        ];
+        listing::sort_rows_in(&mut rows, Some(&dir), 1, false, None);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["subdir", "folder.lnk", "newest_photo.png", "normal.lnk", "older_photo.jpg"]);
         assert!(!link_runas(&plain_txt), "non-.lnk extension must never be treated as a shortcut");
         assert!(!link_runas(&corrupt_lnk), "malformed .lnk must return false");
         assert!(!link_runas(&truncated_lnk), "truncated .lnk must return false");

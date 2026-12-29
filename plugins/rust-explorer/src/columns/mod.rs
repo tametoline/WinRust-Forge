@@ -143,6 +143,7 @@ pub(super) struct ColState {
     pub(super) preview_w_dip: i32,
     pub(super) scroll_x: i32,
     pub(super) hover: Option<(usize, usize)>,
+    pub(super) hover_mark: Option<(usize, usize)>,
     pub(super) hover_sort: Option<usize>,
     pub(super) hover_divider: Option<usize>,
     pub(super) hover_preview_divider: bool,
@@ -169,6 +170,7 @@ impl Default for ColState {
             preview_w_dip: PREVIEW_DEFAULT_W_DIP,
             scroll_x: 0,
             hover: None,
+            hover_mark: None,
             hover_sort: None,
             hover_divider: None,
             hover_preview_divider: false,
@@ -287,6 +289,7 @@ pub(super) fn sort_chip_label((col, asc): (usize, bool)) -> String {
             de: "Größe", fr: "Taille", es: "Tamaño", pt: "Tamanho",
             tw: "大小", tr: "Boyut", ar: "الحجم", uk: "Розмір", pl: "Rozmiar"
         ),
+        4 if marks::on() => marks::sort_chip_name(),
         _ => t!(
             "Имя", "Name",
             ja: "名前", zh: "名称", ko: "이름",
@@ -423,6 +426,7 @@ pub(crate) unsafe fn set_visible(main: HWND, show: bool) {
             s.drag = None;
             s.drop_lit = None;
             s.hover = None;
+            s.hover_mark = None;
             s.hover_sort = None;
             if !s.rename_edit.is_null() {
                 let edit = s.rename_edit;
@@ -553,11 +557,13 @@ pub(crate) fn sync_to_dir(main: HWND, dir: &Path, rows: &[Row]) {
             s.scroll_x = 0;
             s.last_tab = cur_tab;
         }
-        // Cache the fresh rows for `dir`
-        if s.dir_cache.len() >= DIR_CACHE_MAX {
-            s.dir_cache.clear();
+        // Cache the fresh unfiltered rows for `dir`
+        if !filter::is_active() {
+            if s.dir_cache.len() >= DIR_CACHE_MAX {
+                s.dir_cache.clear();
+            }
+            s.dir_cache.insert(norm_key(dir), (active_order, clean_rows.clone()));
         }
-        s.dir_cache.insert(norm_key(dir), (active_order, clean_rows.clone()));
 
         let target_norm = norm_key(dir);
         let existing_idx = s.cols.iter().position(|c| norm_key(&c.dir) == target_norm);
@@ -650,7 +656,7 @@ pub(crate) fn sync_to_dir(main: HWND, dir: &Path, rows: &[Row]) {
                     let want_sort = folders::for_dir(cdir).0;
                     if let Some((cached_sort, mut cached_rows)) = s.dir_cache.get(&key).cloned() {
                         if cached_sort != want_sort {
-                            listing::sort_rows(&mut cached_rows, want_sort.0, want_sort.1, None);
+                            listing::sort_rows_in(&mut cached_rows, Some(cdir), want_sort.0, want_sort.1, None);
                             s.dir_cache.insert(key.clone(), (want_sort, cached_rows.clone()));
                         }
                         let mut col = Column::new(cdir.clone(), width, want_sort, false);
@@ -706,7 +712,7 @@ pub(crate) fn sync_to_dir(main: HWND, dir: &Path, rows: &[Row]) {
                     if let Some(mut col) = old_by_key.remove(&key) {
                         if col.sort != want_sort {
                             col.sort = want_sort;
-                            listing::sort_rows(&mut col.rows, want_sort.0, want_sort.1, None);
+                            listing::sort_rows_in(&mut col.rows, Some(cdir), want_sort.0, want_sort.1, None);
                             s.dir_cache.insert(key.clone(), (want_sort, col.rows.clone()));
                         }
                         col.trail_name = trail.clone();
@@ -720,7 +726,7 @@ pub(crate) fn sync_to_dir(main: HWND, dir: &Path, rows: &[Row]) {
                         s.cols.push(col);
                     } else if let Some((cached_sort, mut cached_rows)) = s.dir_cache.get(&key).cloned() {
                         if cached_sort != want_sort {
-                            listing::sort_rows(&mut cached_rows, want_sort.0, want_sort.1, None);
+                            listing::sort_rows_in(&mut cached_rows, Some(cdir), want_sort.0, want_sort.1, None);
                             s.dir_cache.insert(key.clone(), (want_sort, cached_rows.clone()));
                         }
                         let mut col = Column::new(cdir.clone(), width, want_sort, false);
@@ -849,7 +855,8 @@ pub(crate) fn sort_column_at(main: HWND, ci: usize, col_idx: usize, asc: bool) {
         let focus_name = col.focus_row.and_then(|i| col.rows.get(i)).map(|r| r.name.clone());
         let trail = col.trail_name.clone();
         col.sort = (col_idx, asc);
-        listing::sort_rows(&mut col.rows, col_idx, asc, None);
+        let cdir = col.dir.clone();
+        listing::sort_rows_in(&mut col.rows, Some(&cdir), col_idx, asc, None);
         col.selected = col
             .rows
             .iter()
@@ -946,7 +953,8 @@ pub(crate) fn resort_active_from_st() {
             .collect();
         let focus_name = col.focus_row.and_then(|i| col.rows.get(i)).map(|r| r.name.clone());
         col.sort = (col_idx, asc);
-        listing::sort_rows(&mut col.rows, col_idx, asc, None);
+        let cdir = col.dir.clone();
+        listing::sort_rows_in(&mut col.rows, Some(&cdir), col_idx, asc, None);
         col.selected = col
             .rows
             .iter()
@@ -1016,26 +1024,26 @@ mod tests {
 
     #[test]
     fn relative_chain_anchors_at_start_folder_without_drive_root() {
-        let chain = relative_chain(Path::new(r"D:\Workspace\Music"), Path::new(r"D:\Workspace\Music\AlbumA\Track01"));
+        let chain = relative_chain(Path::new(r"G:\マイドライブ\作曲"), Path::new(r"G:\マイドライブ\作曲\鵺の陰陽師\M41"));
         assert_eq!(
             chain,
             Some(vec![
-                PathBuf::from(r"D:\Workspace\Music"),
-                PathBuf::from(r"D:\Workspace\Music\AlbumA"),
-                PathBuf::from(r"D:\Workspace\Music\AlbumA\Track01"),
+                PathBuf::from(r"G:\マイドライブ\作曲"),
+                PathBuf::from(r"G:\マイドライブ\作曲\鵺の陰陽師"),
+                PathBuf::from(r"G:\マイドライブ\作曲\鵺の陰陽師\M41"),
             ])
         );
         assert_eq!(
-            relative_chain(Path::new(r"D:\Workspace\Music"), Path::new(r"D:\Workspace\Music")),
-            Some(vec![PathBuf::from(r"D:\Workspace\Music")])
+            relative_chain(Path::new(r"G:\マイドライブ\作曲"), Path::new(r"G:\マイドライブ\作曲")),
+            Some(vec![PathBuf::from(r"G:\マイドライブ\作曲")])
         );
         assert_eq!(
-            relative_chain(Path::new(r"D:\Workspace\Music"), Path::new(r"C:\Users\Demo\Downloads")),
+            relative_chain(Path::new(r"G:\マイドライブ\作曲"), Path::new(r"C:\Users\Downloads")),
             None
         );
         assert_eq!(
-            child_name_of(Path::new(r"F:\Projects"), Path::new(r"F:\Projects\App")).as_deref(),
-            Some("App")
+            child_name_of(Path::new(r"F:\Projects"), Path::new(r"F:\Projects\WinRust")).as_deref(),
+            Some("WinRust")
         );
         assert_eq!(
             child_name_of(Path::new(r"F:\"), Path::new(r"F:\Projects")).as_deref(),
@@ -1069,7 +1077,7 @@ mod tests {
 
     #[test]
     fn sort_chip_label_formats_every_column_and_direction() {
-        for c in 0..4 {
+        for c in 0..=4 {
             let up = sort_chip_label((c, true));
             let dn = sort_chip_label((c, false));
             assert!(up.ends_with('↑'), "asc chip should end with up arrow: {up}");

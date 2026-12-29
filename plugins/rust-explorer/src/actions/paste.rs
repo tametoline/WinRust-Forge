@@ -59,8 +59,18 @@ fn direct_copy(paths: &[PathBuf], dir: &Path, cut: bool, prompt_same_folder: boo
     !(cut && paths.iter().all(|p| jobs::same_volume(p, dir))) && jobs::can_fast_copy(paths, dir) && !clash && jobs::writable(dir)
 }
 
-/// Starts a copy or move without blocking the UI thread: clean local copies/cross-volume moves run concurrently via
-/// our parallel copier (`jobs::copy`) with their own progress window; conflicts, same-volume moves, folder links,
+/// Clean same-volume local move with no name clashes and a writable destination: runs through `jobs::move_same_volume`
+/// so locked files/folders show our process-identifying dialog instead of Windows' generic "in use" popup.
+fn can_same_volume_move(paths: &[PathBuf], dir: &Path) -> bool {
+    !paths.is_empty()
+        && paths.iter().all(|p| jobs::same_volume(p, dir))
+        && jobs::can_fast_copy(paths, dir)
+        && !jobs::clashes(paths, dir)
+        && jobs::writable(dir)
+}
+
+/// Starts a copy or move without blocking the UI thread: clean local copies, cross-volume moves, and
+/// same-volume moves run via `jobs::*` (with locking-process identification); conflicts, folder links,
 /// protected folders and portable devices run `IFileOperation` on a background STA worker thread (`shell_transfer`).
 pub(crate) fn start_transfer(
     h: HWND,
@@ -72,10 +82,9 @@ pub(crate) fn start_transfer(
     async_drop: Option<u64>,
 ) -> bool {
     let prompt_same_folder = !matches!(after, AfterTransfer::Paste);
-    let fast = direct_copy(&paths, &dir, cut, prompt_same_folder);
     let seq = cut.then_some(clipboard);
-    if fast {
-        if let Some(job_id) = jobs::copy(h as isize, paths, dir, seq) {
+    let track_job = |opt_id: Option<u64>, after: AfterTransfer| -> bool {
+        if let Some(job_id) = opt_id {
             let cut_seq = if cut { clipboard } else { 0 };
             ACTIVE_JOBS.with_borrow_mut(|m| { m.insert(job_id, JobMeta { clipboard: cut_seq, after, async_drop }); });
             if cut_seq != 0 { CUT_PENDING.with_borrow_mut(|s| { s.insert(cut_seq); }); }
@@ -84,6 +93,11 @@ pub(crate) fn start_transfer(
             sh::end_async_drop(async_drop, false);
             false
         }
+    };
+    if cut && can_same_volume_move(&paths, &dir) {
+        track_job(jobs::move_same_volume(h as isize, paths, dir, seq), after)
+    } else if direct_copy(&paths, &dir, cut, prompt_same_folder) {
+        track_job(jobs::copy(h as isize, paths, dir, seq), after)
     } else {
         shell_transfer::start_fileop(h, cut, paths, dir, if cut { clipboard } else { 0 }, after, async_drop)
     }
@@ -150,6 +164,28 @@ pub(crate) fn make_shortcuts(h: HWND, paths: &[PathBuf], dir: &Path) -> Vec<Path
             Ok(lnk) => made.push(lnk),
             Err(e) => {
                 warn(h, &e); // one box, not one per item: the rest would fail the same way (a read-only folder)
+                break;
+            }
+        }
+    }
+    made
+}
+
+/// "Paste junction link": creates an NTFS directory junction in `dir` for each copied folder on the clipboard.
+pub(crate) fn paste_junctions(h: HWND, dir: &Path) -> Vec<PathBuf> {
+    if zipx::split_zip(dir).is_some() { return Vec::new(); }
+    let Some((paths, _)) = sh::clip_get() else { return Vec::new() };
+    make_junctions(h, &paths, dir)
+}
+
+/// Creates an NTFS directory junction in `dir` pointing to each local directory in `paths`.
+pub(crate) fn make_junctions(h: HWND, paths: &[PathBuf], dir: &Path) -> Vec<PathBuf> {
+    let mut made = Vec::new();
+    for p in paths {
+        match junction::create_junction(p, dir) {
+            Ok(link) => made.push(link),
+            Err(e) => {
+                warn(h, &e);
                 break;
             }
         }

@@ -259,10 +259,10 @@ fn view_above(dir: &Path, view_of: impl Fn(&str) -> Option<(bool, i32)>) -> Opti
     dir.ancestors().skip(1).filter(|d| d.parent().is_some()).find_map(|d| view_of(&norm(&d.to_string_lossy())))
 }
 
-const DEFAULT_COL_DIRS: [bool; 4] = [true, false, true, false];
+const DEFAULT_COL_DIRS: [bool; 5] = [true, false, true, false, true];
 
 struct ColDirCache {
-    dirs: [bool; 4],
+    dirs: [bool; 5],
     stamp: Option<(u64, u64)>,
 }
 
@@ -270,9 +270,9 @@ static COL_DIRS: OnceLock<Mutex<ColDirCache>> = OnceLock::new();
 
 fn col_dirs_file() -> PathBuf { place_file().with_file_name("sort-dirs.txt") }
 
-fn parse_col_dirs(text: &str) -> [bool; 4] {
+fn parse_col_dirs(text: &str) -> [bool; 5] {
     let mut dirs = DEFAULT_COL_DIRS;
-    for (i, tok) in text.split_whitespace().take(4).enumerate() {
+    for (i, tok) in text.split_whitespace().take(5).enumerate() {
         match tok {
             "1" => dirs[i] = true,
             "0" => dirs[i] = false,
@@ -282,8 +282,8 @@ fn parse_col_dirs(text: &str) -> [bool; 4] {
     dirs
 }
 
-fn format_col_dirs(dirs: &[bool; 4]) -> String {
-    format!("{} {} {} {}\n", dirs[0] as u8, dirs[1] as u8, dirs[2] as u8, dirs[3] as u8)
+fn format_col_dirs(dirs: &[bool; 5]) -> String {
+    format!("{} {} {} {} {}\n", dirs[0] as u8, dirs[1] as u8, dirs[2] as u8, dirs[3] as u8, dirs[4] as u8)
 }
 
 fn synced_col_dirs() -> MutexGuard<'static, ColDirCache> {
@@ -322,8 +322,8 @@ fn save_col_dirs(c: &mut ColDirCache) {
 }
 
 /// Computes the next `(col, asc)` when `picked_col` is clicked, keeping each column's direction independent.
-pub(crate) fn next_sort_with_dirs(dirs: &mut [bool; 4], cur_col: usize, cur_asc: bool, picked_col: usize) -> (usize, bool) {
-    let col = picked_col.min(3);
+pub(crate) fn next_sort_with_dirs(dirs: &mut [bool; 5], cur_col: usize, cur_asc: bool, picked_col: usize) -> (usize, bool) {
+    let col = picked_col.min(4);
     if cur_col == col {
         let asc = !cur_asc;
         dirs[col] = asc;
@@ -336,7 +336,7 @@ pub(crate) fn next_sort_with_dirs(dirs: &mut [bool; 4], cur_col: usize, cur_asc:
 /// Picks `picked_col`: clicking the current column flips and saves its direction; clicking another restores its saved direction.
 pub(crate) fn pick_sort_col(cur_col: usize, cur_asc: bool, picked_col: usize) -> (usize, bool) {
     let mut c = synced_col_dirs();
-    let col = picked_col.min(3);
+    let col = picked_col.min(4);
     let result = next_sort_with_dirs(&mut c.dirs, cur_col, cur_asc, col);
     if cur_col == col {
         save_col_dirs(&mut c);
@@ -347,7 +347,7 @@ pub(crate) fn pick_sort_col(cur_col: usize, cur_asc: bool, picked_col: usize) ->
 /// Saves an explicit ascending/descending choice for `col` without affecting the other columns.
 pub(crate) fn set_col_asc(col: usize, asc: bool) {
     let mut c = synced_col_dirs();
-    let col = col.min(3);
+    let col = col.min(4);
     if c.dirs[col] != asc {
         c.dirs[col] = asc;
         save_col_dirs(&mut c);
@@ -401,6 +401,28 @@ pub(super) fn visited(dir: &Path) {
     c.dirty = true;
     drop(c);
     schedule_flush();
+}
+
+/// Returns up to `limit` most frequently visited real folders ordered by decayed visit score (for Quick Jump palette).
+pub(crate) fn frequent_folders(limit: usize) -> Vec<(PathBuf, f32)> {
+    let c = synced();
+    let day = today();
+    let mut out: Vec<(PathBuf, f32)> = c
+        .v
+        .iter()
+        .filter(|f| f.path != EVERYWHERE && !f.path.is_empty())
+        .filter_map(|f| {
+            let p = PathBuf::from(&f.path);
+            if no_folder(&p) {
+                return None;
+            }
+            let sc = f.score_on(day);
+            (sc > 0.0).then_some((p, sc))
+        })
+        .collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out.truncate(limit);
+    out
 }
 
 #[cfg(test)]
@@ -556,23 +578,27 @@ mod tests {
     #[test]
     fn per_column_sort_directions_are_independent_and_round_trip() {
         let mut dirs = DEFAULT_COL_DIRS;
-        assert_eq!(dirs, [true, false, true, false]);
+        assert_eq!(dirs, [true, false, true, false, true]);
         // Toggling Name flips only Name, leaving Date modified as descending.
         assert_eq!(next_sort_with_dirs(&mut dirs, 0, true, 0), (0, false));
-        assert_eq!(dirs, [false, false, true, false]);
+        assert_eq!(dirs, [false, false, true, false, true]);
         // Switching to Date modified restores its saved direction (descending), not Name's.
         assert_eq!(next_sort_with_dirs(&mut dirs, 0, false, 1), (1, false));
         // Clicking Date modified again flips only Date modified to ascending.
         assert_eq!(next_sort_with_dirs(&mut dirs, 1, false, 1), (1, true));
-        assert_eq!(dirs, [false, true, true, false]);
+        assert_eq!(dirs, [false, true, true, false, true]);
         // Switching back to Name restores Name's saved descending direction.
         assert_eq!(next_sort_with_dirs(&mut dirs, 1, true, 0), (0, false));
-        // Switching to Type and Size uses their own independent defaults.
+        // Switching to Type, Size, and Marked uses their own independent defaults.
         assert_eq!(next_sort_with_dirs(&mut dirs, 0, false, 2), (2, true));
         assert_eq!(next_sort_with_dirs(&mut dirs, 2, true, 3), (3, false));
-        // Disk serialization round-trips and tolerates malformed input.
+        assert_eq!(next_sort_with_dirs(&mut dirs, 3, false, 4), (4, true));
+        assert_eq!(next_sort_with_dirs(&mut dirs, 4, true, 4), (4, false));
+        assert_eq!(dirs, [false, true, true, false, false]);
+        // Disk serialization round-trips and tolerates legacy 4-token / malformed input.
         assert_eq!(parse_col_dirs(&format_col_dirs(&dirs)), dirs);
-        assert_eq!(parse_col_dirs("0 1"), [false, true, true, false]);
+        assert_eq!(parse_col_dirs("0 1"), [false, true, true, false, true]);
+        assert_eq!(parse_col_dirs("0 1 0 1"), [false, true, false, true, true]);
         assert_eq!(parse_col_dirs("bad data"), DEFAULT_COL_DIRS);
     }
 }

@@ -53,25 +53,8 @@ pub(crate) fn update_box() -> Box4 {
 
 thread_local! { pub(crate) static SHOW_DEFAULT: Cell<Option<bool>> = const { Cell::new(None) }; } // computed once per job
 
-/// After installing wintools, when the signed-in user's .txt still opens with another program: Windows lets only the user
-/// pick the default, so the done page links to Settings > Default apps > WinRust Notepad, where one click sets it.
 pub(crate) fn show_default_link() -> bool {
-    SHOW_DEFAULT.with(|c| {
-        c.get().unwrap_or_else(|| {
-            let installed = RESULTS.lock().unwrap().iter().any(|(i, install, err)| *install && err.is_none() && PLUGINS[*i].name == "wintools");
-            let notepad = wt_installed_selection().has(winrust_common::wintools::WtTool::Notepad);
-            let v = installed && notepad && !text_default_is_ours();
-            c.set(Some(v));
-            v
-        })
-    })
-}
-
-/// The user's handler for .txt is WinRust Notepad (UserChoiceLatest on newer Windows 11, else UserChoice).
-pub(crate) fn text_default_is_ours() -> bool {
-    let base = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.txt";
-    let choice = reg_str(&format!(r"{base}\UserChoiceLatest\ProgId"), "ProgId").or_else(|| reg_str(&format!(r"{base}\UserChoice"), "ProgId"));
-    choice.is_some_and(|p| p.eq_ignore_ascii_case("WinRustText"))
+    false
 }
 
 /// On/off switch inside the settings panel's first row.

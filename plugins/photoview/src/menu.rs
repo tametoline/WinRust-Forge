@@ -33,11 +33,13 @@ pub(crate) fn shown() -> Option<PathBuf> {
 /// Moves the current file to the Recycle Bin and shows the next picture.
 pub(crate) fn delete_current(hwnd: HWND) {
     let Some(p) = shown() else { return };
+    let started_at = std::time::SystemTime::now();
     let mut from = wide(&p.to_string_lossy());
     from.push(0); // double NUL terminator
     let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
     (op.hwnd, op.wFunc, op.pFrom, op.fFlags) = (hwnd, FO_DELETE, from.as_ptr(), FOF_ALLOWUNDO as u16);
     if unsafe { SHFileOperationW(&mut op) } == 0 && op.fAnyOperationsAborted == 0 {
+        crate::history::record_delete_async(p.clone(), started_at);
         prefetch::evict(&p);
         APP.with_borrow_mut(|a| {
             a.edit = None;
@@ -247,10 +249,14 @@ pub(crate) fn open_with_menu(hwnd: HWND, anchor: RECT) {
         c
     };
     if cmd == choose_idx {
-        let rundll = winrust_common::launch::system_program("rundll32.exe");
-        let _ = Command::new(rundll)
-            .args(["shell32.dll,OpenAs_RunDLL", &path.to_string_lossy()])
-            .spawn();
+        use windows_sys::Win32::UI::Shell::{OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO, SHOpenWithDialog};
+        let wide_path = wide(&path.to_string_lossy());
+        let info = OPENASINFO {
+            pcszFile: wide_path.as_ptr(),
+            pcszClass: null(),
+            oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC,
+        };
+        unsafe { SHOpenWithDialog(hwnd, &info) };
     } else if let Some((_, exe)) = cmd.checked_sub(1).and_then(|i| entries.get(i)) {
         let _ = Command::new(exe).arg(&path).spawn();
     }

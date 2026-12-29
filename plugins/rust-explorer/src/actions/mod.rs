@@ -28,7 +28,16 @@ fn photo_order_from_rows(dir: &Path, rows: &[Row], target: &Path) -> Option<Vec<
     has_target.then_some(pics)
 }
 
-/// Writes the current view's ordered picture list to a temp file for `photoview --order` (cleaned up by photoview).
+/// Directory where `rust-explorer` hands ordered picture lists to `photoview --order`
+/// (under `%LOCALAPPDATA%\WinRust\photoview-order` rather than `%TEMP%` to avoid temp-dropper heuristics).
+fn photo_order_dir() -> PathBuf {
+    env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|base| PathBuf::from(base).join("WinRust").join("photoview-order"))
+        .unwrap_or_else(env::temp_dir)
+}
+
+/// Writes the current view's ordered picture list for `photoview --order` (cleaned up by photoview).
 fn write_photo_order(target: &Path) -> Option<PathBuf> {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let pics = ST.with_borrow(|st| photo_order_from_rows(&st.dir, &st.rows, target))?;
@@ -37,8 +46,10 @@ fn write_photo_order(target: &Path) -> Option<PathBuf> {
         text.push_str(&p.to_string_lossy());
         text.push('\n');
     }
+    let dir = photo_order_dir();
+    let _ = fs::create_dir_all(&dir);
     let seq = SEQ.fetch_add(1, Relaxed);
-    let file = env::temp_dir().join(format!("winrust-pv-order-{}-{seq}.txt", std::process::id()));
+    let file = dir.join(format!("winrust-pv-order-{}-{seq}.txt", std::process::id()));
     fs::write(&file, text.as_bytes()).ok()?;
     Some(file)
 }
@@ -195,7 +206,7 @@ use from_zip::changed_after;
 mod opening;
 pub(super) use opening::{MOST, open_all, open_row};
 mod open;
-pub(crate) use open::{ComGuard, is_lnk, link_runas, run_admin, run_admin_in, shell_execute_path};
+pub(crate) use open::{ComGuard, is_folder_shortcut_row, is_lnk, link_runas, run_admin, run_admin_in, shell_execute_path};
 mod paste;
 mod pasted;
 mod shell_transfer;
