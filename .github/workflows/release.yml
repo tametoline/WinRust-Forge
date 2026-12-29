@@ -41,6 +41,8 @@ jobs:
           Write-Output "version=$tag" >> $env:GITHUB_OUTPUT
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: "true"
 
       - name: Build plugins (Explorer, PhotoView, Player)
         run: powershell -ExecutionPolicy Bypass -File scripts\build-plugins.ps1
@@ -93,6 +95,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: "true"
 
       - name: Sign plugins (Explorer, PhotoView, Player) via SignPath
         uses: signpath/github-action-submit-signing-request@v3
