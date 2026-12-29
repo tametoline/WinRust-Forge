@@ -80,9 +80,7 @@
 ## インストール方法
 
 > [!NOTE]
-> **Windows SmartScreen の警告・コード署名について**: 現在の配布バイナリ（`.exe`）には商用コード署名を付与していないため、初回実行時に「Windows によって PC が保護されました」と表示される場合があります。続行する場合は **「詳細情報」→「実行」** を選択してください。本リポジトリでは [SignPath Foundation](https://signpath.org/) への無料 OSS コード署名申請を進めており、署名方針およびプライバシーポリシーは [CODE_SIGNING.md](CODE_SIGNING.md) に記載しています。
->
-> *Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)*（承認後に適用）
+> **Windows SmartScreen の警告について**: 現在の配布バイナリ（`.exe`）にはコード署名を付与していないため、初回実行時に「Windows によって PC が保護されました」と表示される場合があります。続行する場合は **「詳細情報」→「実行」** を選択してください（自動更新マニフェストの改ざん検知には Ed25519 署名を使用しています）。
 
 ### 方法 A: インストーラー版（おすすめ）
 1. Releases から `WinRust-Forge-Setup-v1.3.2.exe` をダウンロードして実行します（管理者権限）。
