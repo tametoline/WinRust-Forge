@@ -1,6 +1,8 @@
-# WinRust-Forge
+# WinRust-Forge — Where Windows 11 Meets macOS Finder
 
-[HuhDept/WinRust](https://github.com/HuhDept/WinRust) をベースに、**Rust Explorer (`rust-explorer`)**・**PhotoView (`photoview`)**・**Media Player (`player`)** を強化・パッケージ化した Windows 向けファイルマネージャー & メディアツール集です。
+> *A native Rust File Explorer for Windows that blends the best of Windows 11 & macOS Finder — Quick Look, Miller Columns, Dual-Pane tabs, FastCopy-grade transfers, SIMD ZIP, History Timeline, plus built-in Photo Viewer & Media Player.*
+
+[HuhDept/WinRust](https://github.com/HuhDept/WinRust) をベースに、**Rust Explorer (`rust-explorer`)**・**PhotoView (`photoview`)**・**Media Player (`player`)** を強化・パッケージ化した Windows 向けネイティブ高速ファイルマネージャー & メディアツール集です。
 
 > [!IMPORTANT]
 > **公式アップストリームとは独立した署名付きアップデーターを搭載しています。**
